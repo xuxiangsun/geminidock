@@ -289,10 +289,10 @@ LOCK_TICKET_GRACE_SEC = 0.5
 LOCK_BUSY_ALERT_SEC = 300.0
 # 依据: 允许单元测试通过环境变量调低连续锁忙告警阈值，防止 0 或负数误触发
 MIN_LOCK_BUSY_ALERT_SEC = 0.2
-# 依据: 每个挂载目录默认最多保留 12 个空闲对话以控制侧边栏与复用槽规模（需要更高并发时可用 GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 覆盖），多余条目从 conv_pool.json 摘除；启用自动删除（GEMINI_APP_RUN_AUTO_DELETE_CONVS）时写入 pending_conv_deletes.json 随用随清
-MAX_IDLE_CONVS_PER_MOUNT = 12
-# 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小保留 1 个
-MIN_IDLE_CONVS_PER_MOUNT = 1
+# 依据: 默认不保留空闲对话，任务一结束即删（GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 可调高），多余条目从 conv_pool.json 摘除；启用自动删除（GEMINI_APP_RUN_AUTO_DELETE_CONVS）时写入 pending_conv_deletes.json 随用随清
+MAX_IDLE_CONVS_PER_MOUNT = 0
+# 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小值 0
+MIN_IDLE_CONVS_PER_MOUNT = 0
 # 依据: 自动删对话属低优先级后台收尾，最多等锁 5s，拿不到即入队延迟处理
 DELETE_CONV_LOCK_WAIT_SEC = 5.0
 # 依据: 对齐 drain_pending_backup_cleanups 单次上限 10 条，避免单次命令耗时过长
@@ -7179,7 +7179,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-folder-menu", action="store_true", help="兼容参数：无空闲已挂载会话时允许新建对话（现已默认开启，可用 --no-new-conv 关闭）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
-    p.add_argument("--keep", type=int, default=None, help="配合 gc-convs 使用，每个挂载目录保留的空闲对话数（默认取 MAX_IDLE_CONVS_PER_MOUNT）")
+    p.add_argument("--keep", type=int, default=None, help="配合 gc-convs 使用，每个挂载目录保留的空闲对话数（默认取 MAX_IDLE_CONVS_PER_MOUNT=0，任务一结束即删）")
     p.add_argument("--dry-run", action="store_true", help="配合 gc-backups / gc-convs 使用，仅预览计划删除项，不实际删除")
     p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / conv-health / rename-conv / read-model / gc-backups / gc-convs 使用，输出原始 JSON")
     return p

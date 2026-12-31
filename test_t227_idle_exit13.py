@@ -428,6 +428,7 @@ class TestT227IdleExit13(unittest.TestCase):
         env = self._base_env({
             "FAKE_SCENARIO": "ghost_then_serial_neon",
             "FAKE_CONV_STATUS_BY_ID": json.dumps({gid: "not_found" for gid in ghosts}),
+            "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
         })
 
         # 第一次派发：应自动清除 3 个 ghost 槽，带 --model Neon 走新建
