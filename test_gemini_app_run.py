@@ -13,6 +13,7 @@ import os
 import plistlib
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ from pathlib import Path
 WORK_DIR = Path(__file__).resolve().parent
 CLI_BIN = WORK_DIR / "gemini-app-run"
 HELPER_SRC = WORK_DIR / "ax_helper.swift"
-HELPER_BIN = WORK_DIR / "gemini-ax-helper"
+HELPER_BIN = Path(os.environ.get("GEMINI_APP_RUN_TEST_HELPER_BIN", str(WORK_DIR / "gemini-ax-helper")))
 
 
 FAKE_HELPER_PY = r'''#!/usr/bin/env python3
@@ -243,7 +244,7 @@ if cmd == "dispatch":
         cnt += 1
         cnt_f.write_text(str(cnt), encoding="utf-8")
         conv_id = f"sidebar.conversation.c_new{cnt:03d}"
-        print(json.dumps({
+        new_menu_out = {
             "ok": True,
             "code": 0,
             "folder_mode": mode,
@@ -258,7 +259,11 @@ if cmd == "dispatch":
             "gemini_prev_state": os.environ.get("FAKE_GEMINI_PREV_STATE", "minimized"),
             "restore_steps": ["reactivate_prev_app", "restore_prev_focus"],
             "restore_sec": 0.05,
-        }, ensure_ascii=False))
+        }
+        req_model = arg_val("--model")
+        if req_model:
+            new_menu_out.update({"model_tier": req_model, "model_readable": True, "model_changed": True})
+        print(json.dumps(new_menu_out, ensure_ascii=False))
         sys.exit(0)
 
     conv_id = preferred_convs[0] if (simulate_new_menu and preferred_convs) else os.environ.get("FAKE_CONV_ID", "sidebar.conversation.c_fake001")
@@ -2261,6 +2266,129 @@ function run(argv) {
         logs = self._read_logs()
         self.assertEqual(len([e for e in logs if e.get("cmd") == "dispatch"]), 1, logs)
 
+
+    def test_cross_project_task_ids_are_unique(self):
+        """并行不同项目，即便同一秒也不可产生相同 task_id。"""
+        other = self.parent_a / "second"
+        other.mkdir()
+        env = self._base_env(connected=[self.parent_a], extra={"GEMINI_APP_RUN_RESERVE_SEC": "0"})
+        cmd = lambda d: [str(CLI_BIN), "--dir", str(d), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"]
+        a = subprocess.Popen(cmd(self.child_a), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        b = subprocess.Popen(cmd(other), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ao, ae = a.communicate(timeout=30)
+        bo, be = b.communicate(timeout=30)
+        self.assertEqual((a.returncode, b.returncode), (0, 0), (ao, ae, bo, be))
+        states = [json.loads(p.read_text()) for p in (self.state_dir / "tasks").glob("*.json")]
+        self.assertEqual(len(states), 2)
+        self.assertEqual(len({st["task_id"] for st in states}), 2)
+        self.assertEqual({st["dir"] for st in states}, {str(self.child_a), str(other)})
+
+    def test_followup_waits_for_done_ui_to_settle(self):
+        cid = "sidebar.conversation.c_ready"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0,
+                  "last_done": True, "last_outcome": "done", "turns": 1,
+                  "reserved_until": time.time() + 60, "last_used_ts": time.time()}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={
+            "FAKE_CONV_STATUS_SEQ": json.dumps(["busy", "busy", "idle"]),
+            "FAKE_CONTINUE_DONE_ON_CALL": "1", "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
+            "GEMINI_APP_FOLLOWUP_READY_WAIT_SEC": "5"})
+        p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                            "--conv-id", cid, "--timeout", "1", "--poll", "0.5"],
+                           env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        logs = self._read_logs()
+        sends = [r for r in logs if r["cmd"] == "continue-conv"]
+        self.assertEqual(len(sends), 1, logs)
+        self.assertEqual(sends[0]["conv_id"], cid)
+        self.assertGreaterEqual(len([r for r in logs if r["cmd"] == "conv-status"]), 3)
+
+
+
+    def test_locally_busy_lease_retries_even_if_helper_reports_zero_busy(self):
+        cid = "sidebar.conversation.c_active"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "busy", "busy_pid": os.getpid(),
+                  "last_done": False, "last_outcome": "running", "turns": 1}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={
+            "FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.1",
+            "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "1",
+            "GEMINI_APP_RUN_ALLOW_FOLDER_MENU": "0", "GEMINI_APP_RUN_WAIT_SLOT_MIN": "0"})
+        p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                            "--timeout", "1", "--poll", "0.5"], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(p.returncode, 13, p.stderr)
+        self.assertIn("pool_all_busy", p.stderr)
+        sends = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(sends), 2, sends)
+        self.assertTrue(all(cid in r["excluded_convs"] for r in sends))
+
+    def test_followup_does_not_wait_or_send_when_live_lease_exists(self):
+        cid = "sidebar.conversation.c_active_followup"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "busy", "busy_pid": os.getpid(),
+                  "last_done": True, "turns": 1}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={"GEMINI_APP_FOLLOWUP_READY_WAIT_SEC": "5"})
+        p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                            "--conv-id", cid, "--timeout", "1"], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(p.returncode, 18, p.stderr)
+        self.assertFalse(any(r["cmd"] in ("conv-status", "continue-conv") for r in self._read_logs()))
+
+    def test_prechecked_transient_busy_retries_without_new_menu(self):
+        cid = "sidebar.conversation.c_transient"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0,
+                  "last_done": True, "last_outcome": "done", "turns": 1}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={
+            "FAKE_CONV_STATUS_SEQ": json.dumps(["busy", "idle"]),
+            "FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.1",
+            "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "1",
+            "GEMINI_APP_RUN_ALLOW_FOLDER_MENU": "0", "GEMINI_APP_RUN_WAIT_SLOT_MIN": "0",
+            "GEMINI_APP_RUN_RESERVE_SEC": "0"})
+        p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                            "--timeout", "1", "--poll", "0.5"], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        sends = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(sends), 2, sends)
+        self.assertIn(cid, sends[-1]["preferred_convs"])
+
+    def test_reserved_pool_status_and_explicit_expansion(self):
+        cid = "sidebar.conversation.c_reserved"
+        self.state_dir.mkdir()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({"conversations": {
+            cid: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0,
+                  "last_done": True, "last_outcome": "done", "turns": 1,
+                  "reserved_until": time.time() + 60}
+        }}))
+        env = self._base_env(connected=[self.parent_a], extra={
+            "FAKE_SIMULATE_NEW_MENU": "1",
+            "GEMINI_APP_RUN_ALLOW_FOLDER_MENU": "0", "GEMINI_APP_RUN_WAIT_SLOT_MIN": "0"})
+        pf = subprocess.run([str(CLI_BIN), "pool-free", "--dir", str(self.child_a), "--json"],
+                            env=env, capture_output=True, text=True)
+        self.assertEqual(pf.returncode, 1)
+        data = json.loads(pf.stdout)
+        self.assertEqual((data["free_count"], data["reserved_count"], data["total_for_mount"]), (0, 1, 1))
+        base = [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                "--timeout", "1", "--poll", "0.5"]
+        p = subprocess.run(base, env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 13, p.stderr)
+        self.assertIn("保留=1", p.stderr)
+        p = subprocess.run(base + ["--allow-folder-menu"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        pool = json.loads((self.state_dir / "conv_pool.json").read_text())
+        self.assertIn(cid, pool["conversations"])
+        self.assertGreater(pool["conversations"][cid]["reserved_until"], time.time())
+
     def test_followup_same_conv_succeeds(self):
         """追问(--conv-id)校验健康后在同一对话发送追问并产出新 result.md。"""
         cid = "sidebar.conversation.c_fu001"
@@ -3487,7 +3615,7 @@ function run(argv) {
 
     def test_ax_helper_allow_button_shortcut_suffix(self):
         """ax_helper 允许按钮支持「允许/Allow」带快捷键后缀，且拒绝无关后缀。"""
-        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        helper_bin = HELPER_BIN
         self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
         for desc in ("允许，键盘快捷键为 Command Return", "Allow, keyboard shortcut Command Return"):
             p = subprocess.run([str(helper_bin), "self-test-allow-button", "--desc", desc],
@@ -3509,7 +3637,7 @@ function run(argv) {
 
     def test_ax_helper_allow_button_tab_stop_id(self):
         """ax_helper 允许按钮支持 id 为 tab_stop_允许 / tab_stop_Allow。"""
-        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        helper_bin = HELPER_BIN
         self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
         for btn_id in ("tab_stop_允许", "tab_stop_Allow"):
             p = subprocess.run([str(helper_bin), "self-test-allow-button", "--id", btn_id],
@@ -3519,7 +3647,7 @@ function run(argv) {
 
     def test_ax_helper_rename_context_menu_real_fixture(self):
         """基于真机 AXCell/AXMenu 夹具：同格内同 conv_id 菜单（即使 frame=0）可命中，且拒绝误命中其他会话的隐藏菜单。"""
-        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        helper_bin = HELPER_BIN
         self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
         target_cid = "sidebar.conversation.c_54c384f52324b79c"
         # 真机实测结构：AXCell 内与按钮同级的 AXMenu（id=conv_id，关闭态 frame_w=0，含「重命名」项）
@@ -3572,7 +3700,7 @@ function run(argv) {
 
     def test_ax_helper_rename_confirm_button_real_fixture(self):
         """基于真机 AXSheet 夹具：命中 id=tab_stop_确认 / desc=确认，拒绝取消按钮及禁用态。"""
-        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        helper_bin = HELPER_BIN
         self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
         p_ok = subprocess.run(
             [
@@ -4121,6 +4249,287 @@ function run(argv) {
         finally:
             mod.run_helper_json = orig
 
+    def test_setup_and_uninstall_preserve_toml_subtables_null_mcpservers_and_user_dc(self):
+        """setup-agent.sh / uninstall.sh 应兼容 mcpServers=null、清理 Codex 子表防重复键、且卸载时不误删用户自有 desktop-commander。"""
+        setup_script = WORK_DIR / "scripts" / "setup-agent.sh"
+        uninstall_script = WORK_DIR / "uninstall.sh"
+        with tempfile.TemporaryDirectory(prefix="gapp-setup-hardening-") as td:
+            fake_home = Path(td)
+            agy_cfg = fake_home / ".gemini" / "config" / "mcp_config.json"
+            cur_cfg = fake_home / ".cursor" / "mcp.json"
+            codex_cfg = fake_home / ".codex" / "config.toml"
+            agy_cfg.parent.mkdir(parents=True, exist_ok=True)
+            cur_cfg.parent.mkdir(parents=True, exist_ok=True)
+            codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+
+            # 1) mcpServers 为 null 时不应抛 AttributeError，并保留其他顶层键
+            agy_cfg.write_text(json.dumps({"theme": "dark", "mcpServers": None}), encoding="utf-8")
+            cur_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "desktop-commander": {
+                                "command": "npx",
+                                "args": ["-y", "@wonderwhy-er/desktop-commander"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            codex_cfg.write_text(
+                '[mcp_servers.other]\ncommand = "other-bin"\n\n'
+                '[mcp_servers.gemini-app]\ncommand = "/old/python3"\nargs = ["/old/mcp.py"]\n\n'
+                '[mcp_servers.gemini-app.env]\nPATH = "/usr/bin"\n\n'
+                '[mcp_servers.gemini-app-custom]\ncommand = "keep-me"\n',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            fake_bin = fake_home / "fake-bin"
+            fake_bin.mkdir(parents=True, exist_ok=True)
+            for stub_name in ("launchctl", "claude"):
+                stub = fake_bin / stub_name
+                stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                stub.chmod(0o755)
+            env["HOME"] = str(fake_home)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["GEMINIDOCK_DIR"] = str(fake_home / ".local" / "share" / "geminidock")
+
+            p_agy = subprocess.run(["bash", str(setup_script), "--agent", "antigravity"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_agy.returncode, 0, (p_agy.stdout, p_agy.stderr))
+            d_agy = json.loads(agy_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(d_agy["theme"], "dark")
+            self.assertIn("gemini-app", d_agy["mcpServers"])
+
+            # 2) Codex 更新应移除旧 [mcp_servers.gemini-app.env] 子表（避免与行内 env 冲突），且不伤同名 prefix 的其他配置
+            p_codex = subprocess.run(["bash", str(setup_script), "--agent", "codex", "--no-agents-md"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_codex.returncode, 0, (p_codex.stdout, p_codex.stderr))
+            toml_after_setup = codex_cfg.read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.gemini-app]", toml_after_setup)
+            self.assertNotIn("[mcp_servers.gemini-app.env]", toml_after_setup)
+            self.assertIn("[mcp_servers.other]", toml_after_setup)
+            self.assertIn("[mcp_servers.gemini-app-custom]", toml_after_setup)
+            if sys.version_info >= (3, 11):
+                import tomllib
+                parsed = tomllib.loads(toml_after_setup)
+                self.assertIn("gemini-app", parsed["mcp_servers"])
+                self.assertIn("gemini-app-custom", parsed["mcp_servers"])
+
+            # 3) 卸载 --all：应移除 GeminiDock 托管的网关 desktop-commander 与 Codex 子表，同时保留用户自有 desktop-commander
+            d_agy["mcpServers"]["desktop-commander"] = {
+                "url": "http://127.0.0.1:18765/mcp",
+                "headers": {"Authorization": "Bearer test-token"},
+            }
+            d_agy["mcpServers"]["colab-mcp"] = {"command": "/usr/bin/python3", "args": ["bridge.py"]}
+            agy_cfg.write_text(json.dumps(d_agy), encoding="utf-8")
+            codex_cfg.write_text(
+                toml_after_setup
+                + '\n[mcp_servers.colab-mcp]\ncommand = "/usr/bin/python3"\n\n'
+                + '[mcp_servers.colab-mcp.env]\nPATH = "/usr/bin"\n',
+                encoding="utf-8",
+            )
+
+            p_un = subprocess.run(["bash", str(uninstall_script), "--all"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_un.returncode, 0, (p_un.stdout, p_un.stderr))
+
+            d_agy_after = json.loads(agy_cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("gemini-app", d_agy_after["mcpServers"])
+            self.assertNotIn("colab-mcp", d_agy_after["mcpServers"])
+            self.assertNotIn("desktop-commander", d_agy_after["mcpServers"])
+
+            d_cur_after = json.loads(cur_cfg.read_text(encoding="utf-8"))
+            self.assertIn("desktop-commander", d_cur_after["mcpServers"])
+            self.assertEqual(d_cur_after["mcpServers"]["desktop-commander"]["command"], "npx")
+
+            toml_after_un = codex_cfg.read_text(encoding="utf-8")
+            self.assertNotIn("[mcp_servers.gemini-app]", toml_after_un)
+            self.assertNotIn("[mcp_servers.colab-mcp]", toml_after_un)
+            self.assertNotIn("[mcp_servers.colab-mcp.env]", toml_after_un)
+            self.assertIn("[mcp_servers.other]", toml_after_un)
+            self.assertIn("[mcp_servers.gemini-app-custom]", toml_after_un)
+            self.assertTrue(codex_cfg.with_suffix(".toml.bak").is_file())
+            self.assertTrue(agy_cfg.with_suffix(".json.bak").is_file())
+
+            # 4) setup-colab.sh --uninstall 同样应清理 [mcp_servers.colab-mcp.env] 子表
+            colab_script = WORK_DIR / "setup-colab.sh"
+            codex_cfg.write_text(
+                '[mcp_servers.other]\ncommand = "other-bin"\n\n'
+                '[mcp_servers.colab-mcp]\ncommand = "/usr/bin/python3"\n\n'
+                '[mcp_servers.colab-mcp.env]\nPATH = "/usr/bin"\n',
+                encoding="utf-8",
+            )
+            p_cu = subprocess.run(["bash", str(colab_script), "--uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_cu.returncode, 0, (p_cu.stdout, p_cu.stderr))
+            toml_after_cu = codex_cfg.read_text(encoding="utf-8")
+            self.assertNotIn("[mcp_servers.colab-mcp]", toml_after_cu)
+            self.assertNotIn("[mcp_servers.colab-mcp.env]", toml_after_cu)
+            self.assertIn("[mcp_servers.other]", toml_after_cu)
+
+            # 5) setup-mcp.sh --uninstall 仅移除 GeminiDock 托管的网关条目，保留用户自有 desktop-commander
+            mcp_script = WORK_DIR / "setup-mcp.sh"
+            agy_cfg.write_text(
+                json.dumps({"mcpServers": {"desktop-commander": {"command": "npx", "args": ["-y", "@wonderwhy-er/desktop-commander"]}}}),
+                encoding="utf-8",
+            )
+            p_mu_keep = subprocess.run(["bash", str(mcp_script), "--uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_mu_keep.returncode, 0, (p_mu_keep.stdout, p_mu_keep.stderr))
+            self.assertIn("desktop-commander", json.loads(agy_cfg.read_text(encoding="utf-8"))["mcpServers"])
+
+            agy_cfg.write_text(
+                json.dumps({"mcpServers": {"desktop-commander": {"url": "http://127.0.0.1:18765/mcp", "headers": {"Authorization": "Bearer k"}}}}),
+                encoding="utf-8",
+            )
+            p_mu_rm = subprocess.run(["bash", str(mcp_script), "--uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_mu_rm.returncode, 0, (p_mu_rm.stdout, p_mu_rm.stderr))
+            self.assertNotIn("desktop-commander", json.loads(agy_cfg.read_text(encoding="utf-8"))["mcpServers"])
+
+    def test_shell_scripts_safety_and_spaces_in_prefix(self):
+        """离线校验 install.sh / uninstall.sh / setup-mcp.sh / setup-colab.sh / setup-agent.sh 的安全护栏、含空格路径与 JSON/TOML 边界。"""
+        fake_home = self.root / "fake home with space"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        base_env = dict(os.environ, HOME=str(fake_home))
+        base_env.pop("GEMINIDOCK_DIR", None)
+        base_env.pop("GEMINI_APP_KIT_DIR", None)
+
+        # 1) install.sh: 拒绝空 prefix、根目录、$HOME、~/.local、/Users/<other>；接受相对含空格路径并转为绝对路径
+        for bad_prefix in ("", "/", str(fake_home), str(fake_home / ".local"), str(fake_home / ".local" / "share"), "/Users/some_other_user"):
+            p = subprocess.run(["bash", str(WORK_DIR / "install.sh"), "--dry-run", "--prefix", bad_prefix], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p.returncode, 2, (bad_prefix, p.stdout, p.stderr))
+
+        p_rel = subprocess.run(
+            ["bash", str(WORK_DIR / "install.sh"), "--dry-run", "--prefix", "./rel dir/geminidock"],
+            cwd=str(self.root),
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_rel.returncode, 0, p_rel.stderr + p_rel.stdout)
+        self.assertIn(str((self.root / "rel dir" / "geminidock").resolve()), p_rel.stdout)
+
+        # 2) uninstall.sh: 严禁删除 $HOME / ~/.local / /Users/<other> / 带尾斜杠 $HOME/，且非空非 GeminiDock 目录无哨兵文件必须拒删
+        for bad_env, extra_args in (
+            (dict(base_env, GEMINIDOCK_DIR="/"), ["--dry-run"]),
+            (base_env, ["--dry-run", "--prefix", str(fake_home)]),
+            (base_env, ["--dry-run", "--prefix", f"{fake_home}/"]),
+            (base_env, ["--dry-run", "--prefix", str(fake_home / ".local")]),
+            (base_env, ["--dry-run", "--prefix", "/Users/some_other_user"]),
+        ):
+            p = subprocess.run(["bash", str(WORK_DIR / "uninstall.sh"), *extra_args], env=bad_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p.returncode, 2, (extra_args, p.stdout, p.stderr))
+
+        # 无哨兵文件的用户目录即使非 dry-run 也绝不可被 uninstall.sh 误删
+        user_project = fake_home / "my-precious-project"
+        user_project.mkdir(parents=True, exist_ok=True)
+        precious_file = user_project / "important.txt"
+        precious_file.write_text("do not delete", encoding="utf-8")
+        p_sentinel = subprocess.run(
+            ["bash", str(WORK_DIR / "uninstall.sh"), "--prefix", str(user_project)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_sentinel.returncode, 2, p_sentinel.stdout + p_sentinel.stderr)
+        self.assertTrue(precious_file.is_file(), "uninstall.sh must not delete non-GeminiDock directory")
+
+        # 3) setup-mcp.sh: 拒绝非法端口、命令注入与危险 GEMINI_APP_MCP_DIR 卸载路径
+        for bad_port in ("0", "70000", "abc", "18765;id"):
+            p = subprocess.run(["bash", str(WORK_DIR / "setup-mcp.sh"), "--dry-run", "--port", bad_port], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p.returncode, 2, (bad_port, p.stdout, p.stderr))
+        for bad_mcp_dir in ("/", str(fake_home), str(fake_home / ".local")):
+            p = subprocess.run(
+                ["bash", str(WORK_DIR / "setup-mcp.sh"), "--uninstall", "--dry-run"],
+                env=dict(base_env, GEMINI_APP_MCP_DIR=bad_mcp_dir),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p.returncode, 2, (bad_mcp_dir, p.stdout, p.stderr))
+
+        # 4) setup-agent.sh & uninstall.sh: 兼容 mcpServers=null、保住 Dotfiles 软链且保留 0600 权限不被降级为 0644
+        dotfiles_dir = fake_home / "dotfiles"
+        dotfiles_dir.mkdir(parents=True, exist_ok=True)
+        real_ag_cfg = dotfiles_dir / "mcp_config.json"
+        real_ag_cfg.write_text('{"mcpServers": null}\n', encoding="utf-8")
+        os.chmod(real_ag_cfg, 0o600)
+        ag_cfg = fake_home / ".gemini" / "config" / "mcp_config.json"
+        ag_cfg.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(real_ag_cfg, ag_cfg)
+
+        real_cx_cfg = dotfiles_dir / "config.toml"
+        real_cx_cfg.write_text("# dotfiles codex\n", encoding="utf-8")
+        os.chmod(real_cx_cfg, 0o600)
+        cx_cfg = fake_home / ".codex" / "config.toml"
+        cx_cfg.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(real_cx_cfg, cx_cfg)
+
+        space_prefix = fake_home / "custom dir" / "geminidock"
+        space_prefix.mkdir(parents=True, exist_ok=True)
+        (space_prefix / "mcp_server.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (space_prefix / "skills" / "gemini-app").mkdir(parents=True, exist_ok=True)
+        (space_prefix / "skills" / "gemini-app" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+
+        p_ag = subprocess.run(
+            ["bash", str(WORK_DIR / "scripts" / "setup-agent.sh"), "--agent", "antigravity", "--prefix", str(space_prefix)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_ag.returncode, 0, p_ag.stderr + p_ag.stdout)
+        self.assertTrue(ag_cfg.is_symlink(), "setup-agent.sh must preserve dotfiles symlink for mcp_config.json")
+        self.assertEqual(stat.S_IMODE(real_ag_cfg.stat().st_mode), 0o600, "mcp_config.json 0600 mode must not be downgraded")
+        ag_data = json.loads(real_ag_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(ag_data["mcpServers"]["gemini-app"]["args"], [str(space_prefix / "mcp_server.py")])
+
+        # Codex TOML 幂等写两次，校验保留软链、0600 权限、转义路径且不重复生成节
+        for _ in range(2):
+            p_cx = subprocess.run(
+                ["bash", str(WORK_DIR / "scripts" / "setup-agent.sh"), "--agent", "codex", "--no-agents-md", "--prefix", str(space_prefix)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_cx.returncode, 0, p_cx.stderr + p_cx.stdout)
+        self.assertTrue(cx_cfg.is_symlink(), "setup-agent.sh must preserve dotfiles symlink for config.toml")
+        self.assertEqual(stat.S_IMODE(real_cx_cfg.stat().st_mode), 0o600, "config.toml 0600 mode must not be downgraded")
+        toml_text = real_cx_cfg.read_text(encoding="utf-8")
+        self.assertEqual(toml_text.count("[mcp_servers.gemini-app]"), 1, toml_text)
+        self.assertIn(json.dumps(str(space_prefix / "mcp_server.py")), toml_text)
+
+        # 隔离 launchctl / claude 防止非 dry-run 卸载测试影响宿主机真实 LaunchAgent 或 Claude 配置
+        stub_bin = self.root / "stub_bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        for tool in ("launchctl", "claude"):
+            tb = stub_bin / tool
+            tb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            tb.chmod(0o755)
+        base_env["PATH"] = f"{stub_bin}:{base_env.get('PATH', '')}"
+
+        # 含哨兵文件的目录允许正常卸载 --all，且同样保住 dotfiles 软链与 0600 权限
+        p_un = subprocess.run(
+            ["bash", str(WORK_DIR / "uninstall.sh"), "--all", "--prefix", str(space_prefix)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_un.returncode, 0, p_un.stderr + p_un.stdout)
+        self.assertFalse(space_prefix.exists())
+        self.assertTrue(ag_cfg.is_symlink())
+        self.assertTrue(cx_cfg.is_symlink())
+        self.assertEqual(stat.S_IMODE(real_ag_cfg.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(real_cx_cfg.stat().st_mode), 0o600)
+        self.assertNotIn("gemini-app", json.loads(real_ag_cfg.read_text(encoding="utf-8")).get("mcpServers", {}))
+        self.assertNotIn("[mcp_servers.gemini-app]", real_cx_cfg.read_text(encoding="utf-8"))
+
+        # 5) setup-colab.sh: 拒绝根目录与 ~/.local prefix
+        for bad_cb in ("/", str(fake_home / ".local")):
+            p_cb = subprocess.run(["bash", str(WORK_DIR / "setup-colab.sh"), "--dry-run", "--prefix", bad_cb], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_cb.returncode, 2, p_cb.stdout + p_cb.stderr)
+
     def test_setup_agent_handles_empty_and_invalid_mcp_json(self):
         """setup-agent.sh 遇到空的 Antigravity/Cursor MCP 配置文件应视为空对象，遇损坏 JSON 应保留备份并明确报错。"""
         setup_script = WORK_DIR / "scripts" / "setup-agent.sh"
@@ -4161,6 +4570,45 @@ function run(argv) {
             self.assertIn("原文件已备份", p_bad.stderr + p_bad.stdout)
             self.assertTrue(agy_cfg.with_suffix(".json.bak").is_file())
 
+    def test_native_helper_new_conversation_ignores_unselected_old_rows(self):
+        """新建对话后认领 conv_id：刚滚进可视区的旧聊天（如置顶）不能被当成新对话，只认选中且之前没有的那一行。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+
+        def pick(rows, before=()):
+            cmd = [str(HELPER_BIN), "self-test-new-conversation", "--rows-json",
+                   json.dumps([{"id": i, "selected": s} for i, s in rows])]
+            for b in before:
+                cmd += ["--before", b]
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            return p.returncode, json.loads(p.stdout.strip()).get("conv_id")
+
+        # 1) 置顶旧聊天排在前面、之前没列出来：仍要认到后面选中的新对话
+        self.assertEqual(pick([("pinned_old", False), ("known", False), ("new", True)], ["known"]), (0, "new"))
+        # 2) 新行还没画出来：宁可返回空，也不认错
+        self.assertEqual(pick([("pinned_old", False), ("known", False)], ["known"]), (13, None))
+        # 3) 选中的仍是派发前就有的对话：不算新对话
+        self.assertEqual(pick([("known", True)], ["known"]), (13, None))
+        # 4) 派发前侧边栏一行都没读到：仍只认选中的
+        self.assertEqual(pick([("old", False), ("new", True)]), (0, "new"))
+
+        # 两处建槽入口都必须走同一套判断
+        src = HELPER_SRC.read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"= findNewConversationId\(axApp, beforeIds: beforeIds", src)), 2)
+
+        # prepare-pool-slot 要等到新对话空闲后才能还原滚动位置，否则那一行又滚出可视区，会空等到超时
+        block = src[src.index('if cmd == "prepare-pool-slot" {'):src.index('if cmd == "dismiss-backup-prompt" {')]
+        self.assertLess(block.index("slotIdleReady = waitUntil("), block.index("restoreSidebarScrollPosition("))
+
+    def test_native_helper_sidebar_scroll_targets_cover_bottom_and_top(self):
+        """侧边栏逐屏查找必须覆盖最底部，并从起点以上的位置补扫，相邻两屏不留空隙。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        for start in (0.0, 0.03, 0.5, 1.0):
+            with self.subTest(start):
+                p = subprocess.run([str(HELPER_BIN), "self-test-scroll-targets", str(start)], capture_output=True, text=True)
+                got = sorted([start] + [float(x) for x in p.stdout.split()])
+                self.assertEqual((got[0], got[-1]), (0.0, 1.0), got)
+                self.assertLessEqual(max(b - a for a, b in zip(got, got[1:])), 0.09, got)
+
     def test_install_sh_inplace_dry_run_skips_self_copy(self):
         """在安装目录原地运行 install.sh 时应识别同目录并跳过覆盖/删除子目录。"""
         install_sh = WORK_DIR / "install.sh"
@@ -4171,6 +4619,45 @@ function run(argv) {
         )
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertIn("原地运行", p.stdout)
+
+    def test_native_helper_model_selection_exact_match_and_english_labels(self):
+        """切模型：可解析英文「Choose model」；优先完全一致，不把 "Neon High" 当成 "Neon"；找不到时切回原模型；读不到或切不动时及时停止。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+
+        def select(labels, target, *extra):
+            p = subprocess.run(
+                [str(HELPER_BIN), "self-test-select-model", "--labels-json", json.dumps(labels), "--target", target, *extra],
+                capture_output=True, text=True,
+            )
+            d = json.loads(p.stdout.strip())
+            return p.returncode, d["model_tier"], int(d["step_timings_ms"]["steps"])
+
+        many = [f"Model {c}" for c in "ABCDEFGHIJKL"]
+        cases = [
+            # (说明, 按钮文案, 目标, 额外参数, 期望(退出码, 最终模型, 切换步数))
+            ("当前是 Neon High，要 Neon", ["Neon High, Choose model", "Helium, Choose model", "Neon, Choose model"], "Neon", (), (0, "Neon", 2)),
+            ("途中先遇到 Neon High", ["Helium", "Neon High", "Neon"], "Neon", (), (0, "Neon", 2)),
+            ("已经是目标模型", ["Neon, Choose model", "Helium, Choose model"], "neon", (), (0, "Neon", 0)),
+            ("中文文案", ["Neon，选择模型", "Helium，选择模型"], "Helium", (), (0, "Helium", 1)),
+            ("旧英文文案", ["Neon, Select model", "Helium, Select model"], "Helium", (), (0, "Helium", 1)),
+            ("只有包含匹配，转一圈后停在它", ["Helium", "Neon High", "Hydrogen"], "Neon", (), (0, "Neon High", 4)),
+            ("当前模型就是唯一的包含匹配", ["Neon High", "Helium"], "Neon", (), (0, "Neon High", 2)),
+            ("档位超过 8 个", many, "Model L", (), (0, "Model L", 11)),
+            ("没有这个模型，停回原模型", ["Neon High", "Helium", "Neon"], "Argon", (), (14, "Neon High", 3)),
+            ("起点读不到，转完一圈就停", ["", "Neon", "Helium", "Neon"], "Argon", (), (14, "Neon", 3)),
+            ("途中读不到，立即停止", ["Neon", "", "Helium"], "Argon", (), (14, "", 1)),
+            ("切不动，不空按 16 次", ["Neon", "Helium", "Hydrogen"], "Argon", ("--stuck-after", "1"), (14, "Helium", 3)),
+            ("中途卡在 Neon High，不当成 Neon", ["Helium", "Neon High", "Neon"], "Neon", ("--stuck-after", "1"), (14, "Neon High", 3)),
+            ("一步都切不动，沿用包含目标名称的当前模型", ["Neon High"], "Neon", ("--stuck-after", "0"), (0, "Neon High", 2)),
+        ]
+        for name, labels, target, extra, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(select(labels, target, *extra), expected)
+
+        # 没有「下一个模型」菜单项时，仍沿用包含目标名称的当前模型，不报错
+        src = HELPER_SRC.read_text(encoding="utf-8")
+        body = src[src.index("guard let nextItem = findNextModelMenuItem(axApp) else {"):][:400]
+        self.assertLess(body.index("modelMatches(startModel, target: target)"), body.index("return (false"))
 
     def test_native_helper_wake_transition_race_and_fail_safe(self):
         """原生 helper 唤醒状态机：入口严格 fail-safe、解盾过渡期瞬态 nil 防抖不误早退、明确真锁屏零延迟中止、持续 nil 超时 fail-safe 中止且保留权威诊断。"""
@@ -4602,6 +5089,342 @@ function run(argv) {
         cs_block = src[cs_start:cs_end]
         self.assertIn("screen_locked: failure.snapshot.screenLocked", cs_block)
         self.assertIn("display_asleep: failure.snapshot.displayAsleep", cs_block)
+
+        # 6) 消除不安全裸强转与 CF 数组类型混淆：所有 AX 转换均走 CFGetTypeID 安全封装
+        code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in src.splitlines())
+        self.assertIn("func asAXUIElement(", code_only)
+        self.assertIn("func asAXUIElementArray(", code_only)
+        self.assertIn("func asAXValue(", code_only)
+        self.assertNotIn("as? [AXUIElement]", code_only, "禁止绕过 CFGetTypeID 的 [AXUIElement] 直接数组转型")
+
+    def test_ax_helper_dispatch_selects_model_before_send_in_both_branches(self):
+        """源码静态护栏：dispatch 的复用与新建两个分支都必须先切到 --model 指定的模型，切不到就返回 14，不发送。"""
+        src = HELPER_SRC.read_text(encoding="utf-8")
+        start = src.index('if cmd == "dispatch" {')
+        block = src[start:src.index("func toolConfirmationName(", start)]
+        calls = re.findall(r"(selectModelIfNeeded|inputAndSendPromptBackground)\(", block)
+        self.assertEqual(calls, ["selectModelIfNeeded", "inputAndSendPromptBackground"] * 2)
+        new_menu = block[block.index('dispatchMode = "new_menu"'):]
+        before_send = new_menu[:new_menu.index("inputAndSendPromptBackground(")]
+        failure = before_send[before_send.index("if !mRes.ok {"):]
+        for expected in ("emitAndExit(", "code: 14", "available_models:"):
+            self.assertIn(expected, failure)
+
+    def _run_with_model(self, extra_env, *extra_args):
+        env = self._base_env(connected=[self.parent_a], extra={"FAKE_SIMULATE_NEW_MENU": "1", **extra_env})
+        proc = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "5", "--poll", "0.2",
+             "--model", "Helium", *extra_args],
+            env=env, capture_output=True, text=True,
+        )
+        dispatches = [e for e in self._read_logs() if e.get("cmd") == "dispatch"]
+        state = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        return proc, dispatches, state
+
+    def test_new_menu_dispatch_records_model(self):
+        """新建对话派发成功时，任务状态要记下实际使用的模型。"""
+        proc, dispatches, st = self._run_with_model({"FAKE_REDISPATCH_DONE": "1"}, "--allow-folder-menu")
+        self.assertEqual([e["model"] for e in dispatches], ["Helium"], (proc.stdout, proc.stderr))
+        self.assertEqual((st.get("dispatch_mode"), st.get("model_tier")), ("new_menu", "Helium"), st)
+
+    def test_new_menu_model_failure_exits_14_without_redispatch(self):
+        """新建对话里切不到指定模型：直接退 14，不再开第二个对话。"""
+        proc, dispatches, st = self._run_with_model({
+            "FAKE_DISPATCH_FAIL_ON_CALLS": "[1]",
+            "FAKE_DISPATCH_FAIL_EXTRA_JSON": json.dumps({"error": "无法切换到模型", "available_models": ["Neon"]}, ensure_ascii=False),
+        }, "--allow-folder-menu")
+        self.assertEqual(proc.returncode, 14, (proc.stdout, proc.stderr))
+        self.assertEqual(len(dispatches), 1, dispatches)
+        self.assertEqual(st.get("status"), "failed")
+
+    def test_redispatch_after_continue_failures_keeps_model(self):
+        """续跑连续失败后改开新对话重派，也必须带上 --model。"""
+        cid = "sidebar.conversation.c_stuck_model"
+        self._seed_pool_with_conv(cid)
+        proc, dispatches, st = self._run_with_model({
+            "FAKE_CONV_ID": cid,
+            "FAKE_INITIAL_PARTIAL_RESULT": "第一段已完成，未写 DONE\n",
+            "FAKE_CONV_STATUS_SEQ": json.dumps(["idle"]),
+            "FAKE_CONTINUE_FAIL_CODE0": "1",
+            "FAKE_REDISPATCH_DONE": "1",
+            "GEMINI_APP_RUN_CONTINUE_CHECK_SEC": "0.2",
+        })
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual([e["model"] for e in dispatches], ["Helium", "Helium"], dispatches)
+        self.assertEqual((st.get("redispatch_count"), st.get("model_tier")), (1, "Helium"), st)
+
+    def test_quality_gate_markdown_heading_verifies_section_only(self):
+        """校验 check_result_quality：## 验证 缺数字时不得被 ## 改动 / 乱序章节 / 列表项劫持 / 缺章节 Fail-Open 绕过。"""
+        loader = importlib.machinery.SourceFileLoader("gemini_app_run_qgate_check", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        brief_f = self.root / "q_brief.md"
+        brief_f.write_text("任务说明\n\n## 怎么算过\n- 单测全部通过\n", encoding="utf-8")
+
+        bad_samples = [
+            # 1) 标准顺序但 ## 验证 无数字
+            "状态: ok\n\n## 结果\n已完成\n\n## 改动\n修改 3 处逻辑\n\n## 验证\n已目检通过\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+            # 2) 乱序章节（## 验证 排在 ## 改动 前面，不得吞入后文 ## 改动 里的数字）
+            "状态: ok\n\n## 结果\n已完成\n\n## 没做完\n无\n\n## 要我接手\n无\n\n## 验证\n已目检通过\n\n## 改动\n修改 3 处逻辑\n\nDONE\n",
+            # 3) 前文列表项含 `- 验证：调整 2 处`，不得劫持真正的 ## 验证 章节
+            "状态: ok\n\n## 结果\n已完成\n\n## 改动\n- 验证：调整 2 处逻辑\n\n## 验证\n已目检通过\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+            # 4) 缺失 ## 验证 章节时必须 Fail-Closed，不得回退扫全文
+            "状态: ok\n\n## 结果\n已完成 5 项\n\n## 改动\n修改 3 处逻辑\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+        ]
+        for idx, sample in enumerate(bad_samples):
+            p = self.root / f"q_res_bad_{idx}.md"
+            p.write_text(sample, encoding="utf-8")
+            ok_bad, issues_bad = mod.check_result_quality(p, brief_f, self.child_a)
+            self.assertFalse(ok_bad, f"sample {idx} should fail")
+            self.assertTrue(any("验证" in item and "数字" in item for item in issues_bad), (idx, issues_bad))
+
+        res_good = self.root / "q_res_good.md"
+        res_good.write_text(
+            "状态: ok\n\n## 结果\n已完成\n\n## 改动\n修改 3 处逻辑\n\n## 验证\n运行 12 个单测全部通过\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+            encoding="utf-8",
+        )
+        ok_good, issues_good = mod.check_result_quality(res_good, brief_f, self.child_a)
+        self.assertTrue(ok_good, issues_good)
+
+    def test_quality_gate_bullet_verification_section_passes(self):
+        """回归验证：列表式 `- 验证：` / `* 验证：` 带数字证据应通过，无数字时不得吞入后续列表章节的数字。"""
+        mod = self._load_cli_module(self.state_dir)
+        brief_f = self.root / "q_brief_bullet_pass.md"
+        brief_f.write_text("任务说明\n\n## 怎么算过\n- 单测全部通过\n", encoding="utf-8")
+
+        for idx, sample in enumerate(
+            [
+                "状态: ok\n- 结果：已完成\n- 改动：修改 3 处\n- 验证：运行 12 个单测全部通过\n- 没做完：无\n- 要我接手：无\nDONE\n",
+                "状态: ok\n* 结果：已完成\n* 改动：修改 3 处\n* 验证：运行 8 个单测全部通过\n* 没做完：无\n* 要我接手：无\nDONE\n",
+            ]
+        ):
+            p = self.root / f"q_res_bullet_good_{idx}.md"
+            p.write_text(sample, encoding="utf-8")
+            ok, issues = mod.check_result_quality(p, brief_f, self.child_a)
+            self.assertTrue(ok, (idx, issues))
+
+        res_bullet_no_digit = self.root / "q_res_bullet_bad.md"
+        res_bullet_no_digit.write_text(
+            "状态: ok\n- 结果：已完成\n- 验证：已目检通过，未运行测试\n- 改动：修改 3 处逻辑\n- 没做完：无\n- 要我接手：无\nDONE\n",
+            encoding="utf-8",
+        )
+        ok_bad, issues_bad = mod.check_result_quality(res_bullet_no_digit, brief_f, self.child_a)
+        self.assertFalse(ok_bad, issues_bad)
+        self.assertTrue(any("验证" in item and "数字" in item for item in issues_bad), issues_bad)
+
+    def test_quality_gate_heading_verification_stops_at_bullet_section(self):
+        """回归验证：无数字的 `## 验证` 后跟带数字的列表式 `- 改动：` / `* 改动：` 时必须判定为证据不足。"""
+        mod = self._load_cli_module(self.state_dir)
+        brief_f = self.root / "q_brief_bullet_stop.md"
+        brief_f.write_text("任务说明\n\n## 怎么算过\n- 单测全部通过\n", encoding="utf-8")
+
+        for idx, sample in enumerate(
+            [
+                "状态: ok\n\n## 结果\n已完成\n\n## 验证\n已目检通过，未运行测试\n\n- 改动：修改 3 处逻辑\n- 没做完：无\n- 要我接手：无\n\nDONE\n",
+                "状态: ok\n\n## 结果\n已完成\n\n## 验证\n已目检通过，未运行测试\n\n* 改动：修改 3 处逻辑\n* 没做完：无\n* 要我接手：无\n\nDONE\n",
+            ]
+        ):
+            p = self.root / f"q_res_heading_bullet_stop_{idx}.md"
+            p.write_text(sample, encoding="utf-8")
+            ok, issues = mod.check_result_quality(p, brief_f, self.child_a)
+            self.assertFalse(ok, f"sample {idx} should fail")
+            self.assertTrue(any("验证" in item and "数字" in item for item in issues), (idx, issues))
+
+    def test_cli_rejects_non_finite_timeout_and_poll_and_bad_env_int(self):
+        env = self._base_env(connected=[self.parent_a])
+        for bad_args in (
+            ["--timeout", "nan"],
+            ["--timeout", "inf"],
+            ["--poll", "nan"],
+            ["--poll", "inf"],
+            ["--poll", "-1"],
+        ):
+            p = subprocess.run(
+                [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), *bad_args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p.returncode, 2, (bad_args, p.stderr))
+
+        # 非法 GEMINI_APP_RUN_MAX_TOTAL_CONTINUE 环境变量不崩溃并正常回退
+        env_bad_int = self._base_env(connected=[self.parent_a], extra={"GEMINI_APP_RUN_MAX_TOTAL_CONTINUE": "not-an-int"})
+        p_ok = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
+            env=env_bad_int,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+
+    def test_native_helper_arg_validation_and_finite_json_bounds(self):
+        """原生 ax_helper 对缺值/非有限数值参数返回合法失败 JSON 与一致退出码（兼容无 TCC 权限的 CI）。"""
+        self.assertTrue(HELPER_BIN.is_file(), f"缺少编译后的 {HELPER_BIN}")
+        pre_trust_cases = [
+            ["resolve-mount"],
+            ["plan-desktop-restore", "--gemini-state"],
+            ["plan-desktop-restore", "--gemini-state", "invalid_state"],
+            ["self-test-wake-transition", "--frames-json", "not-json"],
+        ]
+        for argv in pre_trust_cases:
+            p = subprocess.run([str(HELPER_BIN), *argv], capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode, 2, (argv, p.stdout, p.stderr))
+            data = json.loads(p.stdout.strip())
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["code"], 2)
+
+        post_trust_cases = [
+            ["stop-conv", "--conv-id", "sidebar.conversation.c1", "--wait-sec", "inf"],
+            ["stop-conv", "--conv-id", "sidebar.conversation.c1", "--wait-sec", "abc"],
+            ["stop-conv", "--conv-id", "sidebar.conversation.c1", "--wait-sec", "-1"],
+            ["unknown-subcommand"],
+        ]
+        for argv in post_trust_cases:
+            p = subprocess.run([str(HELPER_BIN), *argv], capture_output=True, text=True, timeout=5)
+            self.assertIn(p.returncode, (2, 10), (argv, p.stdout, p.stderr))
+            data = json.loads(p.stdout.strip())
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["code"], p.returncode)
+
+        # 实测 sanitizeJSONResult：含 NaN / +Inf / -Inf 的 JSONResult 经 emitAndExit 后必须输出完整合法 JSON 并保留有限字段
+        p_san = subprocess.run([str(HELPER_BIN), "self-test-json-sanitize"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(p_san.returncode, 0, (p_san.stdout, p_san.stderr))
+        san_data = json.loads(p_san.stdout.strip())
+        self.assertTrue(san_data["ok"])
+        self.assertEqual(san_data["message"], "sanitized_ok")
+        self.assertNotIn("foreground_sec", san_data)
+        self.assertNotIn("restore_sec", san_data)
+        self.assertNotIn("sidebar_scroll_before", san_data)
+        self.assertAlmostEqual(san_data["sidebar_scroll_after"], 0.42, places=3)
+        self.assertEqual(san_data["step_timings_ms"], {"valid_ms": 12.5})
+
+    def test_fair_lock_same_fd_reentry_and_signal_window_safety(self):
+        """P0-1 回归：同进程复用单 fd 时，即使信号落入 flock(LOCK_EX) 后、_HELD_LOCK_DEPTH+=1 前的窗口也不得自死锁。"""
+        mod = self._load_cli_module(self.state_dir)
+        lf = mod._get_process_lock_file()
+        # 模拟信号落在刚拿到内核 flock(LOCK_EX) 但 _HELD_LOCK_DEPTH 尚未递增（仍为 0）的瞬间
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mod._HELD_LOCK_DEPTH = 0
+        try:
+            t0 = time.monotonic()
+            with mod.fair_lock("release-lease", mod.LOCK_PRIORITY_HIGH, wait_sec=1.5) as locked:
+                self.assertTrue(locked)
+            self.assertLess(time.monotonic() - t0, 0.5)
+            # 再模拟信号落在 LOCK_UN 刚释放但 _HELD_LOCK_DEPTH 尚未递减（仍为 1）的瞬间：
+            # 1) 若锁空闲，同 fd 重入成功并维持外层深度 1
+            mod._HELD_LOCK_DEPTH = 1
+            with mod.fair_lock("release-lease", mod.LOCK_PRIORITY_HIGH, wait_sec=1.5) as locked2:
+                self.assertTrue(locked2)
+            self.assertEqual(mod._HELD_LOCK_DEPTH, 1)
+
+            # 2) 若外部进程此时已抢走内核锁，绝不无锁闯入临界区，安全回退排队并按 wait_sec 超时返回 False
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            holder = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    "import fcntl, sys, time; f = open(sys.argv[1], 'a+'); fcntl.flock(f.fileno(), fcntl.LOCK_EX); print('READY', flush=True); time.sleep(5)",
+                    str(mod.LOCK_FILE),
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert holder.stdout is not None
+                self.assertEqual(holder.stdout.readline().strip(), "READY")
+                mod._HELD_LOCK_DEPTH = 1
+                with mod.fair_lock("release-lease", mod.LOCK_PRIORITY_HIGH, wait_sec=0.15) as locked3:
+                    self.assertFalse(locked3)
+            finally:
+                holder.kill()
+                holder.wait(timeout=5)
+                if holder.stdout:
+                    holder.stdout.close()
+        finally:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            mod._HELD_LOCK_DEPTH = 0
+
+    def test_sigterm_while_waiting_in_high_priority_fair_lock_does_not_self_deadlock(self):
+        """回归验证：进程在高优 fair_lock 排队等锁期间收到 SIGTERM 触发 stop-conv + release-lease，不得被自身外层旧票据自死锁。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": "sidebar.conversation.c_siglock01",
+                "FAKE_SKIP_INITIAL_RESULT": "1",
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["busy"]),
+                "GEMINI_APP_RUN_CONTINUE_CHECK_SEC": "0.2",
+            },
+        )
+        proc = subprocess.Popen(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "2", "--poll", "0.5"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        lock_fh = None
+        try:
+            # 1) 等任务进入 running 状态
+            deadline = time.monotonic() + 10.0
+            ready = False
+            while time.monotonic() < deadline:
+                files = list((self.state_dir / "tasks").glob(f"*-{proc.pid}.json"))
+                if files:
+                    try:
+                        if json.loads(files[0].read_text(encoding="utf-8")).get("status") == "running":
+                            ready = True
+                            break
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            self.assertTrue(ready, "被测任务未能在 10s 内进入 running")
+
+            # 2) 外部进程抢占 dispatch.lock，等待子进程在 conv-status 高优排队中挂出自己的 0 级票据
+            lock_fh = open(self.state_dir / "dispatch.lock", "a+")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            ticket_seen = False
+            wait_t = time.monotonic() + 5.0
+            while time.monotonic() < wait_t:
+                tickets = list((self.state_dir / "lock_queue").glob(f"0_*_{proc.pid}_*.ticket"))
+                if tickets:
+                    ticket_seen = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(ticket_seen, "未观测到子进程挂出高优排队票据")
+
+            # 3) 在子进程仍阻塞于高优 fair_lock 等锁期间发送 SIGTERM，随后释放外层锁
+            proc.send_signal(signal.SIGTERM)
+            time.sleep(0.15)
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
+            lock_fh = None
+
+            # 4) 修复后子进程必须在数秒内完成 click-stop、释放租约并退出 130，且不遗留任何死票
+            rc = proc.wait(timeout=8.0)
+            self.assertEqual(rc, 130)
+            leftover = list((self.state_dir / "lock_queue").glob(f"*_{proc.pid}_*.ticket"))
+            self.assertEqual(leftover, [], f"退出后残留票据: {leftover}")
+            stop_logs = [e for e in self._read_logs() if e.get("cmd") in ("click-stop", "stop-conv")]
+            self.assertTrue(stop_logs, "收到 SIGTERM 后应正常拿到锁并调用 click-stop/stop-conv")
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                lock_fh.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for s in (proc.stdout, proc.stderr):
+                if s is not None:
+                    s.close()
 
     def test_wait_slot_zero_fails_immediately(self):
         """关闭新建时 --wait-slot 0 与 GEMINI_APP_RUN_WAIT_SLOT_MIN=0 均保持旧行为立刻退出 13，不排队等待。"""
@@ -5266,7 +6089,10 @@ function run(argv) {
             tid3, dir3 = mod.create_task_dir(self.child_a)
         finally:
             mod.datetime.datetime = orig_dt
-        self.assertEqual([tid1, tid2, tid3], ["20261227-234258-01", "20261227-234258-02", "20261227-234258-03"])
+        self.assertEqual(len({tid1, tid2, tid3}), 3, (tid1, tid2, tid3))
+        for tid in (tid1, tid2, tid3):
+            self.assertRegex(tid, r"^20261227-234258-[0-9a-f]{32}$")
+            self.assertNotEqual(tid, "20261227-234258")
         self.assertTrue(dir1.is_dir() and dir2.is_dir() and dir3.is_dir())
 
         # 2) 多进程端到端并发：两目录同一秒各派 2 单（共 4 单），全部 task_id 互不相同
