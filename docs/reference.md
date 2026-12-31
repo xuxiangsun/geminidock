@@ -21,7 +21,7 @@ gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
 
-# 状态观测、会话（gc-convs 默认保留 MAX_IDLE_CONVS_PER_MOUNT=2）与孤儿备份清理、排查
+# 状态观测、会话（gc-convs 默认保留 MAX_IDLE_CONVS_PER_MOUNT=12）与孤儿备份清理、排查
 gemini-app-run status [--all]
 gemini-app-run gc-convs [--keep N] [--dry-run] [--json]
 gemini-app-run gc-backups [--dry-run] [--json]
@@ -52,7 +52,7 @@ bash uninstall.sh [--dry-run] [--all]
 | `10` | 缺少辅助功能权限 | 在「系统设置 → 隐私与安全性 → 辅助功能」勾选宿主应用与 `gemini-ax-helper`（macOS 27.3+ 支持在「系统与 App 保护覆盖」中仅限定授权给 `Gemini.app`；升级过的应用先 `-` 删再 `+` 加） |
 | `11` | Gemini.app 不可用 | 未安装 `/Applications/Gemini.app` 或无法打开主窗口 |
 | `12` | 会话或任务模式异常 | 无法新建对话或切换任务模式；`--fresh` 遇此错误会自动退避 5~10 秒重试 1 次，仍失败时自动退回复用空闲槽（`fresh_fallback=reuse`） |
-| `13` | 目录未连、无空闲槽或派发超时 | 遇未连接目录时先零弹窗自动执行 `connect-folder` 写入书签并在空闲时后台重载菜单，仍失败才返回 `13`；无空闲槽时 `allow_folder_menu` 默认开启（`True`）直接新建对话（无每目录总会话/并发硬上限，`MAX_IDLE_CONVS_PER_MOUNT=2` 仅限完成后保留的空闲槽），仅在关闭自动新建（`--no-new-conv` / `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`）或新建重试仍失败（`fresh_fallback=reuse`）时按 FCFS 排队等待 `--wait-slot`（默认 30 分钟，每 60 秒打印心跳），超时报「等待 N 分钟无空闲槽」；派发超时/缺 `conv_id` 会先按 `task_id` 回查侧边栏尝试恢复，确认未启动才退 `13` 并标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` |
+| `13` | 目录未连、无空闲槽或派发超时 | 遇未连接目录时先零弹窗自动执行 `connect-folder` 写入书签并在空闲时后台重载菜单，仍失败才返回 `13`；无空闲槽时 `allow_folder_menu` 默认开启（`True`）直接新建对话（无每目录总会话/并发硬上限，`MAX_IDLE_CONVS_PER_MOUNT=12` 仅限完成后保留的空闲槽），仅在关闭自动新建（`--no-new-conv` / `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`）或新建重试仍失败（`fresh_fallback=reuse`）时按 FCFS 排队等待 `--wait-slot`（默认 30 分钟，每 60 秒打印心跳），超时报「等待 N 分钟无空闲槽」；派发超时/缺 `conv_id` 会先按 `task_id` 回查侧边栏尝试恢复，确认未启动才退 `13` 并标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` |
 | `14` | 发送提示词失败 | 后台写入 `AXValue` 或点击发送按钮失败 |
 | `15` | 助手编译或运行失败 | 执行 `xcode-select --install` 后重跑 `bash install.sh` |
 | `16` | 对话提前停顿无 `DONE` | 先读已生成的 `result.md`，拿到 `conv_id` 后用 `--conv-id` 追问续做 |
@@ -99,7 +99,7 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
 | `GEMINI_APP_RUN_ALLOW_FOLDER_MENU` | `1` | 默认开启（`allow_folder_menu=True`），无空闲槽时直接新建对话（单锁串行 + 退出码 `12` 自动退避重试 1 次）；设为 `0` 或传 `--no-new-conv` 可恢复旧的「仅复用、不新建」行为 |
 | `GEMINI_APP_RUN_WAIT_SLOT_MIN` | `30` | 关闭自动新建或新建对话重试仍失败（`fresh_fallback=reuse`）时，按 FCFS 排队等待的最长分钟数（`--wait-slot` 优先；设为 `0` 恢复立刻退出 `13`） |
-| `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` | `2` | 每个挂载目录在任务结束后保留在 `conv_pool.json` 中的最大空闲槽位数，超出部分随用随清立即淘汰（当前未设每目录总会话/并发硬上限） |
+| `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` | `12` | 每个挂载目录在任务结束后保留在 `conv_pool.json` 中的最大空闲槽位数，超出部分随用随清立即淘汰（当前未设每目录总会话/并发硬上限） |
 | `GEMINI_APP_RUN_RESERVE_SEC` | `0` | 任务结束后空闲槽位对原调用方的保留秒数（默认 `0` 秒，避免锁死 2 小时导致新建而不复用、也不阻塞超额清理；支持显式覆盖；`pool_candidates_for_mount_detailed` 跳过任何同目录 `idle` 槽时均向 `stderr` 打印明确原因） |
 | `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` | `5~10`（随机） | `--fresh` 及无空闲槽自动新建遇退出码 `12` 或未拿到 `conv_id` 时重试前的退避等待秒数 |
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | `--wait-slot 0` 模式下显式启用时，派发遇 `pool_all_busy` 的最大重试次数 |

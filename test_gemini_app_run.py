@@ -2685,15 +2685,15 @@ function run(argv) {
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def test_pool_prunes_excess_idle_convs_per_mount(self):
-        """每个挂载目录空闲对话超过默认上限 K=2 时从 conv_pool.json 摘除多余条目，保留最近使用的 2 个空闲及全部活跃 busy 对话；GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 仍可覆盖上限。"""
+        """每个挂载目录空闲对话超过默认上限 K=12 时从 conv_pool.json 摘除多余条目，保留最近使用的 12 个空闲及全部活跃 busy 对话；GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 仍可覆盖上限。"""
         self.state_dir.mkdir(parents=True, exist_ok=True)
         other_root = self.root / "other_root"
         other_root.mkdir(parents=True, exist_ok=True)
         mount_a = str(self.parent_a.resolve())
         mount_b = str(other_root.resolve())
         convs = {}
-        # 依据: 构造 10 个 mount_a 空闲 + 2 个活跃 busy + 8 个 mount_b 空闲，验证默认修剪后每目录仅留 2 个空闲且不碰 busy。
-        for i in range(10):
+        # 依据: 构造 16 个 mount_a 空闲 + 2 个活跃 busy + 15 个 mount_b 空闲，验证默认修剪后每目录仅留 12 个空闲且不碰 busy。
+        for i in range(16):
             convs[f"sidebar.conversation.c_a_idle_{i:02d}"] = {
                 "mount_dir": mount_a,
                 "status": "idle",
@@ -2715,7 +2715,7 @@ function run(argv) {
                 "last_done": False,
                 "last_outcome": "running",
             }
-        for i in range(8):
+        for i in range(15):
             convs[f"sidebar.conversation.c_b_idle_{i:02d}"] = {
                 "mount_dir": mount_b,
                 "status": "idle",
@@ -2730,7 +2730,7 @@ function run(argv) {
         pool_file.write_text(json.dumps({"conversations": convs}, ensure_ascii=False), encoding="utf-8")
         env = self._base_env(
             connected=[self.parent_a, other_root],
-            extra={"FAKE_CONV_ID": "sidebar.conversation.c_a_idle_09", "GEMINI_APP_RUN_RESERVE_SEC": "0"},
+            extra={"FAKE_CONV_ID": "sidebar.conversation.c_a_idle_15", "GEMINI_APP_RUN_RESERVE_SEC": "0"},
         )
         p = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
@@ -2741,18 +2741,18 @@ function run(argv) {
         a_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "idle"]
         a_busy = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "busy"]
         b_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_b and e["status"] == "idle"]
-        self.assertEqual(len(a_idle), 2, a_idle)
-        self.assertEqual(sorted(a_idle), [f"sidebar.conversation.c_a_idle_{i:02d}" for i in range(8, 10)])
+        self.assertEqual(len(a_idle), 12, a_idle)
+        self.assertEqual(sorted(a_idle), [f"sidebar.conversation.c_a_idle_{i:02d}" for i in range(4, 16)])
         self.assertEqual(sorted(a_busy), ["sidebar.conversation.c_a_busy_00", "sidebar.conversation.c_a_busy_01"])
-        self.assertEqual(len(b_idle), 2, b_idle)
-        self.assertEqual(sorted(b_idle), [f"sidebar.conversation.c_b_idle_{i:02d}" for i in range(6, 8)])
+        self.assertEqual(len(b_idle), 12, b_idle)
+        self.assertEqual(sorted(b_idle), [f"sidebar.conversation.c_b_idle_{i:02d}" for i in range(3, 15)])
 
-        # 验证环境变量 GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 仍可覆盖默认值 2
+        # 验证环境变量 GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 仍可覆盖默认值 12
         pool_file.write_text(json.dumps({"conversations": convs}, ensure_ascii=False), encoding="utf-8")
         env_override = self._base_env(
             connected=[self.parent_a, other_root],
             extra={
-                "FAKE_CONV_ID": "sidebar.conversation.c_a_idle_09",
+                "FAKE_CONV_ID": "sidebar.conversation.c_a_idle_15",
                 "GEMINI_APP_RUN_RESERVE_SEC": "0",
                 "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "4",
             },
@@ -2767,10 +2767,10 @@ function run(argv) {
         a_busy_ov = [cid for cid, e in pool_ov.items() if e["mount_dir"] == mount_a and e["status"] == "busy"]
         b_idle_ov = [cid for cid, e in pool_ov.items() if e["mount_dir"] == mount_b and e["status"] == "idle"]
         self.assertEqual(len(a_idle_ov), 4, a_idle_ov)
-        self.assertEqual(sorted(a_idle_ov), [f"sidebar.conversation.c_a_idle_{i:02d}" for i in range(6, 10)])
+        self.assertEqual(sorted(a_idle_ov), [f"sidebar.conversation.c_a_idle_{i:02d}" for i in range(12, 16)])
         self.assertEqual(sorted(a_busy_ov), ["sidebar.conversation.c_a_busy_00", "sidebar.conversation.c_a_busy_01"])
         self.assertEqual(len(b_idle_ov), 4, b_idle_ov)
-        self.assertEqual(sorted(b_idle_ov), [f"sidebar.conversation.c_b_idle_{i:02d}" for i in range(4, 8)])
+        self.assertEqual(sorted(b_idle_ov), [f"sidebar.conversation.c_b_idle_{i:02d}" for i in range(11, 15)])
 
     def test_dispatch_calls_rename_conv_and_reuse_renames_again(self):
         """派发拿到 conv_id 后调 rename-conv 改名，复用对话时同样改成新名字，且标题不超过 28 字。"""
@@ -6287,9 +6287,9 @@ function run(argv) {
                 "GEMINI_APP_RUN_RESERVE_SEC": "0",
                 "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
                 "GEMINI_APP_RUN_CONV_DELETE_IDLE_SEC": "120",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
             },
         )
-        env.pop("GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT", None)
         proc = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.parent_a), "--brief", str(self.brief), "--fresh", "--timeout", "10"],
             env=env, capture_output=True, text=True, check=False,
@@ -6340,9 +6340,9 @@ function run(argv) {
                 "FAKE_CONV_STATUS_BY_ID": json.dumps({c_act_1: "busy", c_act_2: "idle", c_act_3: "idle"}),
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
                 "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
             },
         )
-        env_busy.pop("GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT", None)
         p1 = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.parent_a), "--brief", str(self.brief), "--fresh", "--timeout", "10"],
             env=env_busy, capture_output=True, text=True, check=False,
@@ -6407,9 +6407,9 @@ function run(argv) {
                 "GEMINI_APP_RUN_RESERVE_SEC": "0",
                 "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
                 "GEMINI_APP_RUN_CONV_DELETE_IDLE_SEC": "120",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
             },
         )
-        env.pop("GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT", None)
         proc = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.parent_a), "--brief", str(self.brief), "--fresh", "--timeout", "10"],
             env=env, capture_output=True, text=True, check=False,
@@ -6512,6 +6512,7 @@ function run(argv) {
                 "GEMINI_APP_RUN_RESERVE_SEC": "0",
                 "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
                 "GEMINI_APP_RUN_CONV_DELETE_IDLE_SEC": "120",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
             },
         )
         p = subprocess.run(
@@ -7170,7 +7171,7 @@ function run(argv) {
         return out
 
     def test_max_idle_convs_per_mount_default_2_and_env_override(self):
-        """默认每 mount 仅保留最新 2 条 idle conv（保留 live busy）；env 覆盖为 4 时保留 4 条。"""
+        """默认每 mount 仅保留最新 12 条 idle conv（保留 live busy）；env 覆盖为 4 时保留 4 条。"""
         mount_a = self.parent_a
         mount_b = self.root / "mount_b"
         mount_b.mkdir(exist_ok=True)
@@ -7179,7 +7180,7 @@ function run(argv) {
 
         def _seed_pool():
             convs = {}
-            for i in range(1, 7):
+            for i in range(1, 16):
                 convs[f"sidebar.conversation.c_ma_{i:02d}"] = {
                     "mount_dir": str(mount_a),
                     "status": "idle",
@@ -7200,7 +7201,7 @@ function run(argv) {
                 "last_done": False,
                 "last_outcome": "",
             }
-            for i in range(1, 6):
+            for i in range(1, 15):
                 convs[f"sidebar.conversation.c_mb_{i:02d}"] = {
                     "mount_dir": str(mount_b),
                     "status": "idle",
@@ -7213,12 +7214,12 @@ function run(argv) {
                 }
             pool_path.write_text(json.dumps({"conversations": convs}))
 
-        # Phase 1: 未设置 GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT -> 默认保留每 mount 最新 2 条 idle
+        # Phase 1: 未设置 GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT -> 默认保留每 mount 最新 12 条 idle
         _seed_pool()
         env_default = self._base_env(
             connected=[str(mount_a), str(mount_b)],
             extra={
-                "FAKE_CONV_ID": "sidebar.conversation.c_ma_06",
+                "FAKE_CONV_ID": "sidebar.conversation.c_ma_15",
                 "GEMINI_APP_RUN_RESERVE_SEC": "0",
                 "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
                 "GEMINI_APP_RUN_CONV_DELETE_IDLE_SEC": "120",
@@ -7245,15 +7246,15 @@ function run(argv) {
         }
         self.assertEqual(
             ma_idle,
-            {"sidebar.conversation.c_ma_05", "sidebar.conversation.c_ma_06"},
-            f"mount A default idle limit should keep newest 2: {ma_idle}",
+            {f"sidebar.conversation.c_ma_{i:02d}" for i in range(4, 16)},
+            f"mount A default idle limit should keep newest 12: {ma_idle}",
         )
         self.assertIn("sidebar.conversation.c_ma_busy", pool_after_default)
         self.assertEqual(pool_after_default["sidebar.conversation.c_ma_busy"].get("status"), "busy")
         self.assertEqual(
             mb_idle,
-            {"sidebar.conversation.c_mb_04", "sidebar.conversation.c_mb_05"},
-            f"mount B default idle limit should keep newest 2: {mb_idle}",
+            {f"sidebar.conversation.c_mb_{i:02d}" for i in range(3, 15)},
+            f"mount B default idle limit should keep newest 12: {mb_idle}",
         )
 
         # Phase 2: GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT=4 -> mount A 保留最新 4 条 idle
@@ -7261,7 +7262,7 @@ function run(argv) {
         env_override = self._base_env(
             connected=[str(mount_a), str(mount_b)],
             extra={
-                "FAKE_CONV_ID": "sidebar.conversation.c_ma_06",
+                "FAKE_CONV_ID": "sidebar.conversation.c_ma_15",
                 "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "4",
                 "GEMINI_APP_RUN_RESERVE_SEC": "0",
                 "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
@@ -7285,10 +7286,10 @@ function run(argv) {
         self.assertEqual(
             ma_idle_override,
             {
-                "sidebar.conversation.c_ma_03",
-                "sidebar.conversation.c_ma_04",
-                "sidebar.conversation.c_ma_05",
-                "sidebar.conversation.c_ma_06",
+                "sidebar.conversation.c_ma_12",
+                "sidebar.conversation.c_ma_13",
+                "sidebar.conversation.c_ma_14",
+                "sidebar.conversation.c_ma_15",
             },
             f"mount A override=4 should keep newest 4: {ma_idle_override}",
         )
@@ -7345,9 +7346,9 @@ function run(argv) {
                 "GEMINI_APP_RUN_RESERVE_SEC": "0",
                 "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
                 "GEMINI_APP_RUN_CONV_DELETE_IDLE_SEC": "120",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
             },
         )
-        env.pop("GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT", None)
         proc = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.parent_a), "--brief", str(self.brief), "--fresh", "--timeout", "10"],
             env=env,
@@ -7426,9 +7427,9 @@ function run(argv) {
                 "FAKE_CONV_STATUS_BY_ID": json.dumps(status_map),
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
                 "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
             },
         )
-        env_now.pop("GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT", None)
         proc_run = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.parent_a), "--brief", str(self.brief), "--fresh", "--timeout", "10"],
             env=env_now,
@@ -7582,9 +7583,9 @@ function run(argv) {
                 "FAKE_CONV_STATUS_BY_ID": json.dumps(status_by_id),
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
                 "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
             },
         )
-        env.pop("GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT", None)
         env.pop("FAKE_DELETE_CONV_FAIL_IDS", None)
         env.pop("FAKE_DELETE_CONV_NOT_FOUND_IDS", None)
 
@@ -7975,6 +7976,7 @@ function run(argv) {
             extra={
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
                 "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
                 "FAKE_CONV_STATUS_BY_ID": json.dumps({
                     c_keep1: "idle",
                     c_keep2: "idle",
@@ -8044,6 +8046,7 @@ function run(argv) {
             connected=[self.parent_a],
             extra={
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
                 "FAKE_CONV_STATUS_BY_ID": json.dumps(status_map),
             },
         )
@@ -8321,11 +8324,11 @@ function run(argv) {
         self.assertIn(f"跳过池内 idle 槽 {c_fail}：上次未正常完成", p.stderr)
 
     def test_excess_idle_over_2_pruned_even_with_legacy_2h_reserved_until(self):
-        """每目录超额空闲(>2)即使带旧版 2 小时 reserved_until，也在 status 触发时把多出的条目淘汰到最多保留 2 个。"""
+        """每目录超额空闲(>12)即使带旧版 2 小时 reserved_until，也在 status 触发时把多出的条目淘汰到最多保留 12 个。"""
         tasks_base = self.root / "gemini_tasks_gd6_excess_9"
         mount = os.path.realpath(str(self.parent_a))
         now = time.time()
-        cids = [f"sidebar.conversation.c_gd6_ex_{i:02d}" for i in range(9)]
+        cids = [f"sidebar.conversation.c_gd6_ex_{i:02d}" for i in range(15)]
         convs = {}
         for i, cid in enumerate(cids):
             self._create_fake_conv_backup(tasks_base, cid)
@@ -8350,9 +8353,9 @@ function run(argv) {
         p = subprocess.run([str(CLI_BIN), "status"], env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         deleted = [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"]
-        self.assertEqual(set(deleted), set(cids[:7]), f"expected 7 oldest excess idle deleted, got {deleted}")
+        self.assertEqual(set(deleted), set(cids[:3]), f"expected 3 oldest excess idle deleted, got {deleted}")
         pool_after = json.loads(pool_file.read_text(encoding="utf-8")).get("conversations", {})
-        self.assertEqual(set(pool_after.keys()), set(cids[7:]), f"expected newest 2 kept, got {pool_after}")
+        self.assertEqual(set(pool_after.keys()), set(cids[3:]), f"expected newest 12 kept, got {pool_after}")
 
     def test_status_and_pool_status_detect_and_prune_ghost_pool_entries(self):
         """status / pool-status 触发时检测池内侧栏已不存在的幽灵 idle 槽（含带 reserved_until），直接从池与 backup/ 清除且保留真空闲槽。"""
@@ -8443,6 +8446,7 @@ function run(argv) {
             connected=[self.parent_a],
             extra={
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
                 "FAKE_CONV_STATUS_BY_ID": json.dumps(status_map),
             },
         )
@@ -8515,6 +8519,7 @@ function run(argv) {
             connected=[self.parent_a],
             extra={
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "2",
                 "FAKE_CONV_STATUS_BY_ID": json.dumps({cid: "idle" for cid in all_cids}),
             },
         )
