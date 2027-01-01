@@ -52,7 +52,7 @@ bash uninstall.sh [--dry-run] [--all]
 | `10` | 缺少辅助功能权限 | 在「系统设置 → 隐私与安全性 → 辅助功能」勾选宿主应用与 `gemini-ax-helper`（macOS 27.3+ 支持在「系统与 App 保护覆盖」中仅限定授权给 `Gemini.app`；升级过的应用先 `-` 删再 `+` 加） |
 | `11` | Gemini.app 不可用 | 未安装 `/Applications/Gemini.app` 或无法打开主窗口 |
 | `12` | 会话或任务模式异常 | 无法新建对话或切换任务模式；`--fresh` 遇此错误会自动退避 5~10 秒重试 1 次，仍失败时自动退回复用空闲槽（`fresh_fallback=reuse`） |
-| `13` | 目录未连、无空闲槽或派发超时 | 遇未连接目录时先零弹窗自动执行 `connect-folder` 写入书签并在空闲时后台重载菜单，仍失败才返回 `13`；无空闲槽时 `allow_folder_menu` 默认开启（`True`）直接新建对话（无每目录总会话/并发硬上限，`MAX_IDLE_CONVS_PER_MOUNT=12` 仅限完成后保留的空闲槽），仅在关闭自动新建（`--no-new-conv` / `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`）或新建重试仍失败（`fresh_fallback=reuse`）时按 FCFS 排队等待 `--wait-slot`（默认 30 分钟，每 60 秒打印心跳），超时报「等待 N 分钟无空闲槽」；派发超时/缺 `conv_id` 会先按 `task_id` 回查侧边栏尝试恢复，确认未启动才退 `13` 并标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` |
+| `13` | 目录未连、无空闲槽或派发超时 | 遇未连接目录时先零弹窗自动执行 `connect-folder` 写入书签并在空闲时后台重载菜单，仍失败才返回 `13`；侧边栏「全部」等会话分组折叠时 `ax_helper.swift` 会在查找/新建会话前自动后台展开（避免找不到会话触发误判）；无空闲槽时 `allow_folder_menu` 默认开启（`True`）直接新建对话（无每目录总会话/并发硬上限，`MAX_IDLE_CONVS_PER_MOUNT=12` 仅限完成后保留的空闲槽），仅在关闭自动新建（`--no-new-conv` / `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`）或新建重试仍失败（`fresh_fallback=reuse`）时按 FCFS 排队等待 `--wait-slot`（默认 30 分钟，每 60 秒打印心跳），超时报「等待 N 分钟无空闲槽」；派发超时/缺 `conv_id` 会先按 `task_id` 回查侧边栏尝试恢复，确认未启动才退 `13` 并标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` |
 | `14` | 发送提示词失败 | 后台写入 `AXValue` 或点击发送按钮失败 |
 | `15` | 助手编译或运行失败 | 执行 `xcode-select --install` 后重跑 `bash install.sh` |
 | `16` | 对话提前停顿无 `DONE` | 先读已生成的 `result.md`，拿到 `conv_id` 后用 `--conv-id` 追问续做 |

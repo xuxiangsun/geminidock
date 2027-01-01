@@ -54,6 +54,7 @@ let kSkipPostWaitQuickVerifySec: Double = 0.3 // 依据: 12-11 并发锁优化�
 let kBackupPromptDismissWaitSec: Double = 2.0 // 依据: 后台 AXPress「继续」后等待备份上限卡片消失确认; 实测: AXPress 后 SwiftUI 卡片 0.2-0.5s 移除; 未验证: 高负载极限刷新耗时
 let kMaxReuseScanCandidates = 15 // 依据: 侧边栏复用扫描候选上限,平衡冷启动发现成功率与派发耗时; 实测: 15 条以内扫描 <2s; 未验证: 超长历史列表场景
 let kSidebarToggleTimeoutSec: Double = 1.5 // 依据: 侧边栏折叠时后台按 sidebar_toggle 等待会话列表出现; 实测: 0.2-0.4s 展开; 未验证: 高负载极限耗时
+let kSidebarGroupExpandTimeoutSec: Double = 1.5 // 依据: 侧栏会话分组折叠时后台按分组标题按钮等待展开或会话项出现; 实测: 参考 sidebar_toggle 0.2-0.4s 展开量级; 未验证: 实机折叠态展开极限耗时
 let kConvSwitchTimeoutSec: Double = 1.5 // 依据: 侧边栏 AXPress 切换会话后等待输入区与挂载标签就绪; 实测: 0.25-0.5s 渲染完成; 未验证: 长对话渲染上限
 let kSidebarScrollParentMaxHops = 12 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找侧栏 AXScrollArea 的最大层数; 未验证: 大版本嵌套加深时需调大
 let kSidebarScrollStep: Double = 0.08 // 依据: 侧栏懒加载每屏约 20 条,按 0.08 步进约 13 步覆盖全表且相邻屏有重叠不漏项; 未验证: 超过 300 条会话时需调小步长
@@ -144,7 +145,10 @@ struct JSONResult: Codable {
     var deleted: Bool? = nil
     var still_present: Bool? = nil
     var conversations: [SidebarConvSummary]? = nil
+    var sidebar_group_expanded: Bool? = nil
 }
+
+var gSidebarGroupAutoExpanded: Bool = false
 
 func sanitizeFiniteDouble(_ v: Double?) -> Double? {
     guard let val = v, val.isFinite else { return nil }
@@ -160,6 +164,9 @@ func sanitizeJSONResult(_ res: JSONResult) -> JSONResult {
     if let timings = res.step_timings_ms {
         let cleaned = timings.filter { $0.value.isFinite }
         out.step_timings_ms = cleaned.isEmpty ? nil : cleaned
+    }
+    if out.sidebar_group_expanded == nil && gSidebarGroupAutoExpanded {
+        out.sidebar_group_expanded = true
     }
     return out
 }
@@ -1627,15 +1634,87 @@ func hasAnySidebarConversation(_ mw: AXUIElement) -> Bool {
     }) != nil
 }
 
+func isSidebarGroupValueCollapsed(_ rawValue: String) -> Bool {
+    let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return false }
+    if trimmed == "已展开" || trimmed.lowercased() == "expanded" {
+        return false
+    }
+    return true
+}
+
+func findSidebarConversationGroupHeaderButton(_ mw: AXUIElement) -> AXUIElement? {
+    let root = findSidebarContainer(mw) ?? mw
+    let outlineDepth = (root === mw) ? 10 : 6
+    guard let outline = axFind(root, maxDepth: outlineDepth, pred: {
+        axString($0, kAXRoleAttribute) == "AXOutline"
+    }) else {
+        return nil
+    }
+    guard let filterBtn = axFind(outline, maxDepth: 8, pred: {
+        axString($0, kAXRoleAttribute) == "AXButton" &&
+        axString($0, "AXIdentifier") == "sidebar.taskFilterMenu"
+    }) else {
+        return nil
+    }
+    guard let group = axParent(filterBtn),
+          axString(group, kAXRoleAttribute) == "AXGroup" else {
+        return nil
+    }
+    for sibling in axChildren(group) {
+        if axString(sibling, kAXRoleAttribute) == "AXButton" &&
+           axString(sibling, "AXIdentifier").isEmpty {
+            return sibling
+        }
+    }
+    return nil
+}
+
+@discardableResult
+func expandCollapsedSidebarConversationGroup(_ axApp: AXUIElement) -> Bool {
+    guard let mw = getMainWindow(axApp) else { return false }
+    guard let headerBtn = findSidebarConversationGroupHeaderButton(mw) else {
+        return true
+    }
+    let val = axString(headerBtn, kAXValueAttribute)
+    if !isSidebarGroupValueCollapsed(val) {
+        return true
+    }
+    let hadAnyBefore = hasAnySidebarConversation(mw)
+    _ = axPress(headerBtn)
+    let expanded = waitUntil(timeoutSec: kSidebarGroupExpandTimeoutSec, intervalMs: 80) {
+        guard let w = getMainWindow(axApp) else { return false }
+        if let btn = findSidebarConversationGroupHeaderButton(w),
+           !isSidebarGroupValueCollapsed(axString(btn, kAXValueAttribute)) {
+            return true
+        }
+        if !hadAnyBefore && hasAnySidebarConversation(w) {
+            return true
+        }
+        return false
+    }
+    if expanded {
+        gSidebarGroupAutoExpanded = true
+    }
+    return expanded
+}
+
 func ensureSidebarVisible(_ axApp: AXUIElement) -> Bool {
     guard let mw = getMainWindow(axApp) else { return false }
-    if hasAnySidebarConversation(mw) { return true }
+    if hasAnySidebarConversation(mw) {
+        return expandCollapsedSidebarConversationGroup(axApp)
+    }
+    if findSidebarConversationGroupHeaderButton(mw) != nil {
+        return expandCollapsedSidebarConversationGroup(axApp)
+    }
     if let toggle = axFind(mw, maxDepth: 10, pred: { axString($0, "AXIdentifier") == "sidebar_toggle" }) {
-        axPress(toggle)
-        return waitUntil(timeoutSec: kSidebarToggleTimeoutSec, intervalMs: 80) {
+        _ = axPress(toggle)
+        let sidebarOpened = waitUntil(timeoutSec: kSidebarToggleTimeoutSec, intervalMs: 80) {
             guard let w = getMainWindow(axApp) else { return false }
-            return hasAnySidebarConversation(w)
+            return hasAnySidebarConversation(w) || findSidebarConversationGroupHeaderButton(w) != nil
         }
+        guard sidebarOpened else { return false }
+        return expandCollapsedSidebarConversationGroup(axApp)
     }
     return false
 }
@@ -1948,6 +2027,7 @@ func findNewConversationId(
     beforeIds: Set<String>,
     timeoutSec: Double
 ) -> (id: String, scrolled: Bool, scrollBefore: Double?) {
+    _ = ensureSidebarVisible(axApp)
     func selectedNewId() -> String? {
         guard let w = getMainWindow(axApp) else { return nil }
         let items = listSidebarConversations(w).filter { !beforeIds.contains($0.id) }.map { item -> (id: String, selected: Bool) in

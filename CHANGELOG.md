@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### 修复
+- **侧边栏会话分组折叠时自动展开（`ax_helper.swift`）**：
+  - 新增 `expandCollapsedSidebarConversationGroup`（配合 `findSidebarConversationGroupHeaderButton` 与 `isSidebarGroupValueCollapsed`），在 `AXOutline` 中以同 `AXGroup` 下的 `sidebar.taskFilterMenu` 兄弟按钮为稳定锚点定位会话分组标题按钮，遇非空 `AXValue` 且非 `已展开`/`Expanded` 时自动后台 `AXPress` 并等待 `kSidebarGroupExpandTimeoutSec`（1.5s）展开，不触碰「笔记本」分组且在无锚点时直接放行。
+  - 已接入 `ensureSidebarVisible`（避免侧栏已开但分组折叠时误按 `sidebar_toggle` 关掉侧栏，同时在 `sidebar_toggle` 打开侧栏后继续展开折叠分组）与 `findNewConversationId` 开头，覆盖 `list-convs`、`prepare-pool-slot`、`dispatch --fresh`、复用检索与删查路径；`JSONResult` 新增可选诊断字段 `sidebar_group_expanded`。
+
 ### 变更
 - **每挂载目录默认空闲槽上限由 `2` 调至 `12`（`MAX_IDLE_CONVS_PER_MOUNT=12`）**：原默认值 `2` 会在任务结束后清理掉预热好的并发槽位，导致下一批并发任务被迫串行重建对话；调至 `12` 后经 8 路并发实测验证通过。
 - **默认 `0` 秒保留期、随用随清、幽灵池记录自动清除与普通后台窗口静默删除**：

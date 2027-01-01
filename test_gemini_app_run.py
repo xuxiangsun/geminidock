@@ -8604,6 +8604,75 @@ function run(argv) {
         self.assertTrue(conv_dir.is_dir(), "对话目录本身绝不能被删")
         self.assertTrue((valid_wdir / "keep.txt").is_file(), "workspace/ 必须保持完整")
 
+    def test_sidebar_conversation_group_expand_helper_and_rule(self):
+        """静态断言：ax_helper.swift 具备侧栏会话分组自动展开函数，锚点为 sidebar.taskFilterMenu 且不硬编码折叠文案。"""
+        src = HELPER_SRC.read_text(encoding="utf-8")
+        code_only = "\n".join(re.sub(r"//.*$", "", ln) for ln in src.splitlines())
+
+        self.assertIn("let kSidebarGroupExpandTimeoutSec:", code_only)
+        self.assertIn("var sidebar_group_expanded: Bool?", code_only)
+        self.assertIn("func isSidebarGroupValueCollapsed(", code_only)
+        self.assertIn("func findSidebarConversationGroupHeaderButton(", code_only)
+        self.assertIn("func expandCollapsedSidebarConversationGroup(", code_only)
+
+        # 提取 isSidebarGroupValueCollapsed 函数体，确认仅以「已展开 / expanded」反判，不硬编码折叠文案
+        m_val = re.search(
+            r"func isSidebarGroupValueCollapsed\([^)]*\)\s*->\s*Bool\s*\{(.*?)\n\}",
+            code_only,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_val, "未找到 isSidebarGroupValueCollapsed 实现")
+        val_body = m_val.group(1)
+        self.assertIn('"已展开"', val_body)
+        self.assertIn('"expanded"', val_body)
+        for bad_literal in ('"已折叠"', '"已收起"', '"collapsed"', '"Collapsed"'):
+            self.assertNotIn(bad_literal, val_body, f"禁止硬编码折叠态文案: {bad_literal}")
+
+        # 提取 findSidebarConversationGroupHeaderButton 函数体，确认以 sidebar.taskFilterMenu 为锚点且不碰笔记本分组
+        m_hdr = re.search(
+            r"func findSidebarConversationGroupHeaderButton\([^)]*\)\s*->\s*AXUIElement\?\s*\{(.*?)\n\}",
+            code_only,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_hdr, "未找到 findSidebarConversationGroupHeaderButton 实现")
+        hdr_body = m_hdr.group(1)
+        self.assertIn('"sidebar.taskFilterMenu"', hdr_body)
+        self.assertIn('"AXOutline"', hdr_body)
+        self.assertIn('"AXGroup"', hdr_body)
+        self.assertNotIn("newNotebookButton", hdr_body)
+
+    def test_sidebar_conversation_group_expand_wired_in_entry_paths(self):
+        """静态断言：ensureSidebarVisible 与 findNewConversationId 均已接入会话分组自动展开。"""
+        src = HELPER_SRC.read_text(encoding="utf-8")
+        code_only = "\n".join(re.sub(r"//.*$", "", ln) for ln in src.splitlines())
+
+        m_vis = re.search(
+            r"func ensureSidebarVisible\([^)]*\)\s*->\s*Bool\s*\{(.*?)\n\}",
+            code_only,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_vis, "未找到 ensureSidebarVisible 实现")
+        vis_body = m_vis.group(1)
+        self.assertIn("findSidebarConversationGroupHeaderButton(", vis_body)
+        self.assertGreaterEqual(
+            vis_body.count("expandCollapsedSidebarConversationGroup("),
+            2,
+            "ensureSidebarVisible 需在侧栏已展开及 sidebar_toggle 打开后均处理折叠分组",
+        )
+
+        m_new = re.search(
+            r"func findNewConversationId\((.*?)\n\}",
+            code_only,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_new, "未找到 findNewConversationId 实现")
+        new_body = m_new.group(1)
+        idx_ensure = new_body.find("ensureSidebarVisible(axApp)")
+        idx_selected = new_body.find("func selectedNewId()")
+        self.assertNotEqual(idx_ensure, -1, "findNewConversationId 开头需调用 ensureSidebarVisible")
+        self.assertNotEqual(idx_selected, -1)
+        self.assertLess(idx_ensure, idx_selected, "ensureSidebarVisible 须在扫描新会话前执行")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
