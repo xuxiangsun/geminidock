@@ -10,6 +10,7 @@
   - 已接入 `ensureSidebarVisible`（避免侧栏已开但分组折叠时误按 `sidebar_toggle` 关掉侧栏，同时在 `sidebar_toggle` 打开侧栏后继续展开折叠分组）与 `findNewConversationId` 开头，覆盖 `list-convs`、`prepare-pool-slot`、`dispatch --fresh`、复用检索与删查路径；`JSONResult` 新增可选诊断字段 `sidebar_group_expanded`。
 
 ### 变更
+- **每挂载目录默认保留空闲对话由 `12` 调至 `0`（`MAX_IDLE_CONVS_PER_MOUNT=0`、`MIN_IDLE_CONVS_PER_MOUNT=0`）**：原因：会话跑完即删，不占侧栏与 `backup/`；无并发硬上限，缺槽默认直建新对话（仍可用 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 调高）。
 - **每挂载目录默认空闲槽上限由 `2` 调至 `12`（`MAX_IDLE_CONVS_PER_MOUNT=12`）**：原默认值 `2` 会在任务结束后清理掉预热好的并发槽位，导致下一批并发任务被迫串行重建对话；调至 `12` 后经 8 路并发实测验证通过。
 - **默认 `0` 秒保留期、随用随清、幽灵池记录自动清除与普通后台窗口静默删除**：
   - **空闲槽默认 `0` 秒保留期（`RESERVE_SECONDS=0`）**：默认值由 `7200`（2 小时）改为 `0`，任务完成后空闲槽不再被锁定 2 小时，下一次同目录派发可立即复用，且超额空闲清理（每目录 `MAX_IDLE_CONVS_PER_MOUNT=2`）在任务结束 / `status` / `pool-status` / 派发入口立即生效；保留 `GEMINI_APP_RUN_RESERVE_SEC` 支持显式覆盖；`pool_candidates_for_mount_detailed` 跳过任何同目录 `idle` 槽时向 `stderr` 打印明确跳过原因。
