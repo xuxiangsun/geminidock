@@ -257,6 +257,10 @@ RESERVE_SECONDS = 0
 MAX_CONV_TITLE_CHARS = 28
 # 依据: 侧栏改名仅做菜单定位与输入确认，10 秒超时足够且失败不拖慢派发
 RENAME_HELPER_TIMEOUT_SEC = 10.0
+# 依据: 派发刚落笔时 Gemini.app 仍在生成自动标题，推迟至 20s 首次改名，失败按 20s/60s/150s 退避最多尝试 3 次
+RENAME_RETRY_DELAYS_SEC = (20.0, 60.0, 150.0)
+# 依据: 延迟改名属低优先级后台动作，等锁上限 5s，避免与并发派发抢前台 AX 焦点
+RENAME_LOCK_WAIT_SEC = 5.0
 # 侧栏编号取运行目录名生成的 4 位短号
 APP_TAG_LEN = 4
 # 依据: 任务书约定仍在产出时每次自动延长 30 分钟(1800 秒)
@@ -1891,21 +1895,141 @@ def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
     return f"{clean_line}·{clean_brief}{suffix}"[:MAX_CONV_TITLE_CHARS]
 
 
-def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool, str]:
-    """调用 helper 给侧栏会话改名；失败只记警告、不抛异常、不影响派活。"""
+def get_rename_retry_delays_sec() -> tuple[float, ...]:
+    """返回延迟改名重试时间点（秒），支持 GEMINI_APP_RUN_RENAME_DELAYS_SEC 供单测覆盖。"""
+    raw = os.environ.get("GEMINI_APP_RUN_RENAME_DELAYS_SEC", "").strip()
+    if not raw:
+        return RENAME_RETRY_DELAYS_SEC
+    vals: list[float] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            v = float(part)
+            if v >= 0.0:
+                vals.append(v)
+        except ValueError:
+            return RENAME_RETRY_DELAYS_SEC
+    return tuple(vals) if vals else RENAME_RETRY_DELAYS_SEC
+
+
+def rename_conversation_best_effort(
+    conv_id: str,
+    conv_title: str,
+    *,
+    warn: bool = True,
+    lock_wait_sec: float | None = RENAME_LOCK_WAIT_SEC,
+) -> tuple[bool, str, int]:
+    """持低优锁调用 helper 给侧栏会话改名；失败不抛异常、不影响任务。"""
     cid = (conv_id or "").strip()
     title = (conv_title or "").strip()[:MAX_CONV_TITLE_CHARS]
     if not cid or not title:
-        return False, ""
-    r_code, r_resp = run_helper_json(
-        ["rename-conv", "--conv-id", cid, "--title", title],
-        timeout_sec=RENAME_HELPER_TIMEOUT_SEC,
-    )
+        return False, "", 0
+    with fair_lock("rename-conv", LOCK_PRIORITY_LOW, wait_sec=lock_wait_sec) as acquired:
+        if not acquired:
+            err = "锁忙（未在等待上限内拿到 rename-conv 锁）"
+            if warn:
+                eprint(f"[gemini-app-run] 警告：重命名会话 {cid} 为「{title}」失败（{err}），不影响任务继续。")
+            return False, err, 0
+        r_code, r_resp = run_helper_json(
+            ["rename-conv", "--conv-id", cid, "--title", title],
+            timeout_sec=RENAME_HELPER_TIMEOUT_SEC,
+        )
     if r_code == 0 and r_resp.get("ok"):
-        return True, ""
+        return True, "", 0
     err = str(r_resp.get("error") or r_resp.get("message") or f"exit {r_code}")
-    eprint(f"[gemini-app-run] 警告：重命名会话 {cid} 为「{title}」失败（code={r_code}：{err}），不影响任务继续。")
-    return False, err
+    if warn:
+        eprint(f"[gemini-app-run] 警告：重命名会话 {cid} 为「{title}」失败（code={r_code}：{err}），不影响任务继续。")
+    return False, err, r_code
+
+
+class DeferredConvRenamer:
+    """延迟改名控制器：轮询期按退避表最多试 len(delays) 次，任务结束补试 1 次，全败只记 1 行告警。"""
+
+    def __init__(
+        self,
+        conv_title: str,
+        conv_id: str = "",
+        *,
+        dispatched_at: float | None = None,
+        delays: tuple[float, ...] | None = None,
+        lock_wait_sec: float | None = RENAME_LOCK_WAIT_SEC,
+    ) -> None:
+        self.conv_title = (conv_title or "").strip()[:MAX_CONV_TITLE_CHARS]
+        self.delays = tuple(delays) if delays is not None else get_rename_retry_delays_sec()
+        self.lock_wait_sec = lock_wait_sec
+        self.conv_id = ""
+        self.dispatched_at = 0.0
+        self.poll_attempts = 0
+        self.total_attempts = 0
+        self.done = False
+        self.finalized = False
+        self.last_error = ""
+        self.last_code = 0
+        self.warned = False
+        if conv_id:
+            self.reset(conv_id, dispatched_at)
+
+    def reset(self, conv_id: str, now: float | None = None) -> None:
+        self.conv_id = (conv_id or "").strip()
+        self.dispatched_at = now if now is not None else time.time()
+        self.poll_attempts = 0
+        self.total_attempts = 0
+        self.done = False
+        self.finalized = False
+        self.last_error = ""
+        self.last_code = 0
+        self.warned = False
+
+    def _attempt_once(self) -> bool:
+        self.total_attempts += 1
+        ok, err, code = rename_conversation_best_effort(
+            self.conv_id,
+            self.conv_title,
+            warn=False,
+            lock_wait_sec=self.lock_wait_sec,
+        )
+        if ok:
+            self.done = True
+            self.last_error = ""
+            self.last_code = 0
+            return True
+        self.last_error = err
+        self.last_code = code
+        return False
+
+    def maybe_try(self, now: float | None = None) -> bool:
+        if not self.conv_title or not self.conv_id or self.done:
+            return False
+        if self.poll_attempts >= len(self.delays):
+            return False
+        cur = now if now is not None else time.time()
+        if cur - self.dispatched_at < self.delays[self.poll_attempts]:
+            return False
+        self.poll_attempts += 1
+        self._attempt_once()
+        return True
+
+    def finalize(self, *, conv_alive: bool = True) -> bool:
+        if self.finalized or not self.conv_title or not self.conv_id:
+            self.finalized = True
+            return False
+        self.finalized = True
+        if self.done:
+            return False
+        if conv_alive:
+            self._attempt_once()
+            if self.done:
+                return True
+        if not self.done and not self.warned and (self.total_attempts > 0 or self.last_error):
+            self.warned = True
+            code_part = f"code={self.last_code}：" if self.last_code else ""
+            eprint(
+                f"[gemini-app-run] 警告：重命名会话 {self.conv_id} 为「{self.conv_title}」失败"
+                f"（已尝试 {self.total_attempts} 次，{code_part}{self.last_error}），不影响任务继续。"
+            )
+        return True
 
 
 def _is_entry_actively_reserved(entry: dict, now: float) -> bool:
@@ -4029,8 +4153,6 @@ def dispatch_new_conversation_locked(
                 if app_tag:
                     convs[new_cid]["app_tag"] = app_tag
                 save_pool(pool)
-                if conv_title:
-                    rename_conversation_best_effort(new_cid, conv_title)
     return code, resp, new_cid
 
 
@@ -5449,8 +5571,6 @@ def cmd_run(args) -> int:
     conv_title = (getattr(args, "conv_title", None) or "").strip()[:MAX_CONV_TITLE_CHARS]
     if not conv_title and line_name:
         conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
-    rename_ok = False
-    rename_err = ""
     state_file = TASKS_DIR / f"{task_id}-{os.getpid()}.json"
     state = {
         "line": line_name,
@@ -5824,8 +5944,6 @@ def cmd_run(args) -> int:
                                     convs[target_conv_id]["app_tag"] = eff_tag
                                 save_pool(pool)
                                 leased_conv_id = target_conv_id
-                                if conv_title:
-                                    rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
                             else:
                                 if c_resp.get("timeout"):
                                     code = 13
@@ -6226,8 +6344,6 @@ def cmd_run(args) -> int:
                                 if active_slot_ticket is not None:
                                     active_slot_ticket.leave()
                                     active_slot_ticket = None
-                                if conv_title:
-                                    rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
                             else:
                                 code = 13
                                 resp = {"ok": False, "code": 13, "error": "派发未拿到 conv_id", "missing_conv_id": True}
@@ -6565,9 +6681,7 @@ def cmd_run(args) -> int:
     state["conv_title"] = conv_title
     state["app_tag"] = app_tag
     if conv_title:
-        state["rename_ok"] = rename_ok
-        if rename_err:
-            state["rename_error"] = rename_err
+        state["rename_ok"] = False
     state["mount_dir"] = actual_mount
     state["prev_app"] = resp.get("prev_app", "")
     state["backup_skipped"] = backup_skipped
@@ -6625,6 +6739,18 @@ def cmd_run(args) -> int:
     extended_count = 0  # 依据: 自动延时次数初值为 0
     quality_followup_count = 0  # 依据: 交回自检追问轮数初值为 0
     active_conv_id = leased_conv_id or resp.get("conv_id") or ""
+    deferred_renamer = DeferredConvRenamer(conv_title, active_conv_id, dispatched_at=started_ts)
+
+    def _sync_rename_state(changed: bool, *, persist: bool = True) -> None:
+        if not changed or not conv_title:
+            return
+        state["rename_ok"] = deferred_renamer.done
+        if deferred_renamer.done:
+            state.pop("rename_error", None)
+        elif deferred_renamer.last_error:
+            state["rename_error"] = deferred_renamer.last_error
+        if persist:
+            save_state(state_file, state)
     steer_file_raw = (getattr(args, "steer_file", None) or os.environ.get("GEMINI_APP_STEER_FILE", "")).strip()
     steer_file = Path(steer_file_raw) if steer_file_raw else None
     extend_active_window_sec = get_extend_active_window_sec()
@@ -6694,6 +6820,7 @@ def cmd_run(args) -> int:
                     state["steered"] = steered_count
                     state["extended"] = extended_count
                     state["quality_followups"] = quality_followup_count
+                    _sync_rename_state(deferred_renamer.finalize(conv_alive=bool(active_conv_id)), persist=False)
                     save_state(state_file, state)
                     eprint(f"[gemini-app-run] 任务 {task_id} 完成，耗时 {fmt_duration(elapsed)}（排队 {queue_sec_val:.1f}s / 派发 {dispatch_sec_val:.1f}s / 生成 {elapsed:.1f}s）。")
                     print(str(result_path))
@@ -6727,6 +6854,7 @@ def cmd_run(args) -> int:
                         eprint(f"[gemini-app-run] 警告：任务 {task_id} 中途插话失败：{err_s}")
 
             now = time.time()
+            _sync_rename_state(deferred_renamer.maybe_try(now))
             if now >= deadline_ts:
                 cur_alive_mtime = 0.0
                 if alive_path.is_file():
@@ -7024,7 +7152,11 @@ def cmd_run(args) -> int:
                                             conv_not_found_since = None
                                             state.pop("needs_attention_since", None)
                                             touch_alive_file(task_dir, time.time())
+                                            deferred_renamer.reset(active_conv_id)
                                             state["conv_id"] = active_conv_id
+                                            if conv_title:
+                                                state["rename_ok"] = False
+                                                state.pop("rename_error", None)
                                             state["dispatch_mode"] = r_resp.get("dispatch_mode", "new_menu")
                                             state["redispatch_count"] = redispatch_count
                                             state["app_state"] = "working"
@@ -7125,6 +7257,8 @@ def cmd_run(args) -> int:
             sleep_for = min(poll_sec, max(0.2, deadline_ts - now))
             time.sleep(sleep_for)
     finally:
+        conv_alive_at_end = bool(active_conv_id) and lease_last_outcome not in ("lost", "failed") and conv_not_found_since is None
+        _sync_rename_state(deferred_renamer.finalize(conv_alive=conv_alive_at_end))
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
         cleanup_target_cid = active_conv_id or leased_conv_id
         gc_skip_cids: set[str] | None = None
